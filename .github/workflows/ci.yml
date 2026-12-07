@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       run_cuda:
-        description: Run hardware tests on a configured self-hosted CUDA runner
+        description: Run hardware tests on a configured self-hosted Linux CUDA runner
+        type: boolean
+        default: false
+      run_cuda_windows:
+        description: Run hardware tests on a configured self-hosted Windows CUDA runner
         type: boolean
         default: false
       run_multi_gpu:
@@ -75,12 +79,12 @@ jobs:
         run: >-
           go test -tags cuda
           -exec "compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 99"
-          ./tests -run 'TestNativeGraph|TestNativeOps|TestNativeBLAS|TestNativeKernel|TestNativeStream|TestNativeFFTStream|TestMemoryPoolOwnership|TestMemoryRetention|TestHardwareDevice|TestHardwareSetDevice' -count=1
+          ./tests -run 'TestSimpleNativeOperations|TestNativeGraph|TestNativeOps|TestNativeBLAS|TestNativeKernel|TestNativeStream|TestNativeFFTStream|TestMemoryPoolOwnership|TestMemoryRetention|TestHardwareDevice|TestHardwareSetDevice' -count=1
       - name: Check native uninitialized device reads
         run: >-
           go test -tags cuda
           -exec "compute-sanitizer --tool initcheck --report-api-errors no --error-exitcode 99"
-          ./tests -run 'TestNativeGraph|TestNativeOps|TestNativeBLAS|TestNativeKernel|TestNativeStream|TestNativeFFTStream' -count=1
+          ./tests -run 'TestSimpleNativeOperations|TestNativeGraph|TestNativeOps|TestNativeBLAS|TestNativeKernel|TestNativeStream|TestNativeFFTStream' -count=1
       - name: Check native solver and FFT device memory
         run: >-
           go test -tags cuda
@@ -102,6 +106,47 @@ jobs:
           go test -tags cuda
           -exec "compute-sanitizer --tool initcheck --report-api-errors no --error-exitcode 99"
           ./libraries -run TestCuDSS -count=1
+
+  cuda-windows:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cuda_windows
+    runs-on: [self-hosted, windows, x64, cuda]
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check GPU and toolkit
+        shell: pwsh
+        run: |
+          if (-not $env:CUDA_PATH) { throw 'CUDA_PATH must identify the installed toolkit' }
+          nvidia-smi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:CUDA_PATH 'bin\nvcc.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Command gcc -ErrorAction Stop
+      - name: Require native CUDA and smoke-test libraries
+        shell: pwsh
+        run: .\run_hardware_mode.ps1 -Command @('go','run','-tags','cuda','./cmd/gocuda-native-smoke')
+      - name: Test CUDA mode without cache
+        shell: pwsh
+        run: .\run_hardware_mode.ps1 -Command @('go','test','-tags','cuda','-v','-count=1','./...')
+      - name: Require nvcc compilation and GPU launch
+        shell: pwsh
+        env:
+          GOCUDA_REQUIRE_NVCC_TEST: "1"
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere is required to find MSVC' }
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC C++ build tools not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "MSVC environment setup not found: $vcvars" }
+          $command = "call `"$vcvars`" >nul && powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"& .\run_hardware_mode.ps1 -Command @('go','test','-tags','cuda','./tests','-run','^TestCompileCUDANativeAndLaunch$','-count=1')`""
+          & $env:ComSpec /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   multi-gpu:
     if: github.event_name == 'workflow_dispatch' && inputs.run_multi_gpu

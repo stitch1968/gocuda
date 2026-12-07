@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 
 	cuda "github.com/stitch1968/gocuda"
+	"github.com/stitch1968/gocuda/internal"
 	"github.com/stitch1968/gocuda/memory"
+	"github.com/stitch1968/gocuda/streams"
 )
 
 // cuTENSOR - High-Performance Tensor Operations Library
@@ -87,15 +90,19 @@ const (
 
 // CuTensorDescriptor descriptor
 type CuTensorDescriptor struct {
-	dataType   TensorDataType
-	layout     TensorLayout
-	dimensions []int
-	strides    []int
-	baseOffset int64
-	alignReq   int
+	dataType      TensorDataType
+	layout        TensorLayout
+	dimensions    []int
+	strides       []int
+	baseOffset    int64
+	alignReq      int
+	nativeStrided bool
 }
 
-var errCuTensorUnsupported = errors.New("cutensor native path unsupported for requested parameters")
+// ErrCuTensorUnsupported indicates that a native cuTENSOR operation is unavailable.
+var ErrCuTensorUnsupported = errors.New("cutensor native path unsupported for requested parameters")
+
+var errCuTensorUnsupported = ErrCuTensorUnsupported
 
 // ContractionDescriptor contraction descriptor
 type ContractionDescriptor struct {
@@ -123,8 +130,11 @@ const (
 	ContractionAlgoLowestMemory
 )
 
-// CuTensorHandle handle
+// CuTensorHandle holds cuTENSOR state. Synchronous operations complete before
+// returning; Synchronize waits for asynchronous operations and retries cleanup
+// after an error. Do not copy it.
 type CuTensorHandle struct {
+	mu           sync.Mutex
 	handle       *memory.Memory
 	workspace    *memory.Memory
 	planCache    map[string]*TensorPlan
@@ -134,6 +144,67 @@ type CuTensorHandle struct {
 	streamHandle *memory.Memory
 	nativeHandle uintptr
 	native       bool
+	nativeOnly   bool
+	deviceID     int
+	pending      *cuTensorNativeWork
+}
+
+type cuTensorNativeWork struct {
+	synchronize func() error
+	needsSync   bool
+	cleanup     []func() error
+	retentions  []*memory.Retention
+}
+
+func (work *cuTensorNativeWork) retain(buffers ...*memory.Memory) error {
+	for i, buffer := range buffers {
+		retention, err := buffer.Retain()
+		if err != nil {
+			return fmt.Errorf("cuTENSOR buffer %d: %w", i, err)
+		}
+		work.retentions = append(work.retentions, retention)
+	}
+	return nil
+}
+
+func (work *cuTensorNativeWork) finish() error {
+	if work.needsSync {
+		if err := work.synchronize(); err != nil {
+			return fmt.Errorf("cuTENSOR synchronization failed: %w", err)
+		}
+		work.needsSync = false
+	}
+	for len(work.cleanup) > 0 {
+		last := len(work.cleanup) - 1
+		if err := work.cleanup[last](); err != nil {
+			return err
+		}
+		work.cleanup = work.cleanup[:last]
+	}
+	for _, retention := range work.retentions {
+		retention.Release()
+	}
+	work.retentions = nil
+	return nil
+}
+
+func (handle *CuTensorHandle) finishNativeWork(work *cuTensorNativeWork) error {
+	if err := work.finish(); err != nil {
+		handle.pending = work
+		return err
+	}
+	return nil
+}
+
+func (handle *CuTensorHandle) drainNativeWork() error {
+	if handle.pending == nil {
+		return nil
+	}
+	if err := handle.runNative(handle.pending.finish); err != nil {
+		return err
+	}
+	handle.pending = nil
+	return nil
 }
 
 // TensorMathMode math modes
@@ -148,6 +219,7 @@ const (
 
 // TensorPlan for optimized execution
 type TensorPlan struct {
+	owner          *CuTensorHandle
 	handle         *memory.Memory
 	operation      TensorOperation
 	algorithm      ContractionAlgorithm
@@ -175,7 +247,11 @@ func CreateCuTensorHandle() (*CuTensorHandle, error) {
 		return nil, err
 	}
 	if cuda.ShouldUseCuda() && cutensorNativeAvailable() {
-		handle, err := createNativeCuTensorHandle()
+		deviceID, err := internal.CurrentDevice()
+		if err != nil {
+			return nil, err
+		}
+		handle, err := createCuTensorHandleOnDevice(deviceID)
 		if err == nil {
 			return handle, nil
 		}
@@ -184,6 +260,121 @@ func CreateCuTensorHandle() (*CuTensorHandle, error) {
 		}
 	}
 	return createDeterministicCuTensorHandle()
+}
+
+// CreateNativeCuTensorHandleOnDevice creates a device-bound handle that rejects
+// operations requiring the Go fallback instead of silently executing them.
+func CreateNativeCuTensorHandleOnDevice(deviceID int) (*CuTensorHandle, error) {
+	if err := ensureCudaReady(); err != nil {
+		return nil, err
+	}
+	if !cuda.ShouldUseCuda() || !cutensorNativeAvailable() {
+		return nil, streams.ErrNativeCUDAUnavailable
+	}
+	if deviceID < 0 || deviceID >= internal.GetCudaDeviceCount() {
+		return nil, fmt.Errorf("device ID %d out of range", deviceID)
+	}
+	handle, err := createCuTensorHandleOnDevice(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	handle.nativeOnly = true
+	return handle, nil
+}
+
+func createCuTensorHandleOnDevice(deviceID int) (*CuTensorHandle, error) {
+	var handle *CuTensorHandle
+	binding := &CuTensorHandle{deviceID: deviceID}
+	err := binding.runNative(func() error {
+		var createErr error
+		handle, createErr = createNativeCuTensorHandle()
+		return createErr
+	})
+	if err != nil {
+		if handle != nil {
+			cleanupErr := internal.RunOnDevice(deviceID, func() error { return destroyNativeCuTensorHandle(handle) })
+			return nil, errors.Join(err, cleanupErr)
+		}
+		return nil, err
+	}
+	handle.deviceID = deviceID
+	return handle, nil
+}
+
+func (handle *CuTensorHandle) runNative(fn func() error) error {
+	var operationErr error
+	if err := internal.RunOnDevice(handle.deviceID, func() error {
+		operationErr = fn()
+		return nil
+	}); err != nil {
+		if operationErr != nil {
+			return errors.Join(err, fmt.Errorf("cuTENSOR operation failed: %w", operationErr))
+		}
+		return err
+	}
+	return operationErr
+}
+
+func (handle *CuTensorHandle) checkActive() error {
+	if handle == nil {
+		return fmt.Errorf("nil cuTENSOR handle")
+	}
+	if handle.nativeHandle == 0 && handle.handle == nil {
+		return fmt.Errorf("cuTENSOR handle has been destroyed")
+	}
+	return nil
+}
+
+func (handle *CuTensorHandle) useNativeTensorLayouts(descs ...*CuTensorDescriptor) bool {
+	if !handle.native {
+		return false
+	}
+	if handle.nativeOnly {
+		return true
+	}
+	for _, desc := range descs {
+		if desc == nil || desc.layout != TensorLayoutColMajor {
+			return false
+		}
+	}
+	return true
+}
+
+func (handle *CuTensorHandle) validateNativeStridedDescriptors(descs ...*CuTensorDescriptor) error {
+	if !handle.nativeOnly {
+		for _, desc := range descs {
+			if desc != nil && desc.nativeStrided {
+				return fmt.Errorf("%w: strided descriptors require a native-only handle", ErrCuTensorUnsupported)
+			}
+		}
+	}
+	return nil
+}
+
+func (handle *CuTensorHandle) lockActive() error {
+	if handle == nil {
+		return fmt.Errorf("nil cuTENSOR handle")
+	}
+	handle.mu.Lock()
+	if err := handle.checkActive(); err != nil {
+		handle.mu.Unlock()
+		return err
+	}
+	if err := handle.drainNativeWork(); err != nil {
+		handle.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// Synchronize waits for pending native work and retries any failed cleanup.
+// It does not synchronize unrelated work on other CUDA streams.
+func (handle *CuTensorHandle) Synchronize() error {
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	handle.mu.Unlock()
+	return nil
 }
 
 func createDeterministicCuTensorHandle() (*CuTensorHandle, error) {
@@ -228,6 +419,23 @@ func CreateCuTensorDescriptor(dataType TensorDataType, dimensions []int, layout 
 	if len(dimensions) == 0 {
 		return nil, fmt.Errorf("tensor must have at least one dimension")
 	}
+	if dataType < TensorFloat16 || dataType > TensorBFloat16 {
+		return nil, fmt.Errorf("invalid tensor data type: %d", dataType)
+	}
+	if layout < TensorLayoutRowMajor || layout > TensorLayoutCustom {
+		return nil, fmt.Errorf("invalid tensor layout: %d", layout)
+	}
+	maxInt := int(^uint(0) >> 1)
+	size := getTensorDataTypeSize(dataType)
+	for _, dim := range dimensions {
+		if dim <= 0 {
+			return nil, fmt.Errorf("tensor dimensions must be positive")
+		}
+		if size > maxInt/dim {
+			return nil, fmt.Errorf("tensor size exceeds supported range")
+		}
+		size *= dim
+	}
 
 	// Calculate strides based on layout
 	strides := make([]int, len(dimensions))
@@ -271,7 +479,116 @@ func CreateCuTensorDescriptor(dataType TensorDataType, dimensions []int, layout 
 	return desc, nil
 }
 
+// CreateNativeStridedCuTensorDescriptor creates a descriptor with strides in
+// elements. Strides must be positive and satisfy cuTENSOR's non-overlapping
+// dense-layout rule. The descriptor requires a native-only cuTENSOR handle.
+// The allocation must cover the last addressed element, including padding.
+func CreateNativeStridedCuTensorDescriptor(dataType TensorDataType, dimensions, strides []int) (*CuTensorDescriptor, error) {
+	desc, err := CreateCuTensorDescriptor(dataType, dimensions, TensorLayoutCustom)
+	if err != nil {
+		return nil, err
+	}
+	if len(strides) != len(dimensions) {
+		return nil, fmt.Errorf("tensor stride count must match rank")
+	}
+	type axis struct{ stride, dimension int }
+	axes := make([]axis, len(strides))
+	maxInt := int(^uint(0) >> 1)
+	size := getTensorDataTypeSize(dataType)
+	span := size
+	for i, stride := range strides {
+		if stride <= 0 || stride > maxInt/size {
+			return nil, fmt.Errorf("tensor strides must be positive and representable")
+		}
+		byteStride := stride * size
+		if dimensions[i]-1 > (maxInt-span)/byteStride {
+			return nil, fmt.Errorf("tensor storage span exceeds supported range")
+		}
+		span += (dimensions[i] - 1) * byteStride
+		desc.strides[i] = byteStride
+		axes[i] = axis{stride, dimensions[i]}
+	}
+	slices.SortFunc(axes, func(a, b axis) int {
+		if a.stride < b.stride {
+			return -1
+		}
+		if a.stride > b.stride {
+			return 1
+		}
+		if a.dimension < b.dimension {
+			return -1
+		}
+		if a.dimension > b.dimension {
+			return 1
+		}
+		return 0
+	})
+	for i := 1; i < len(axes); i++ {
+		prev := axes[i-1]
+		if prev.stride > maxInt/prev.dimension || axes[i].stride < prev.stride*prev.dimension {
+			return nil, fmt.Errorf("tensor strides do not satisfy cuTENSOR non-overlap requirements")
+		}
+	}
+	desc.nativeStrided = true
+	return desc, nil
+}
+
+func tensorStorageBytes(desc *CuTensorDescriptor) int64 {
+	span := int64(getTensorDataTypeSize(desc.dataType))
+	for i, dim := range desc.dimensions {
+		span += int64(dim-1) * int64(desc.strides[i])
+	}
+	return span
+}
+
 // Tensor Contraction Operations
+
+func validateCuTensorContraction(descA *CuTensorDescriptor, modesA []int, descB *CuTensorDescriptor, modesB []int, descC *CuTensorDescriptor, modesC []int) error {
+	if descA == nil || descB == nil || descC == nil {
+		return fmt.Errorf("tensor descriptors cannot be nil")
+	}
+	if descA.dataType != descB.dataType || descA.dataType != descC.dataType {
+		return fmt.Errorf("tensor contraction requires matching data types")
+	}
+	type modeInfo struct {
+		extent  int
+		tensors uint8
+	}
+	modes := make(map[int]modeInfo)
+	for i, tensor := range []struct {
+		desc   *CuTensorDescriptor
+		labels []int
+	}{{descA, modesA}, {descB, modesB}, {descC, modesC}} {
+		if len(tensor.labels) != len(tensor.desc.dimensions) {
+			return fmt.Errorf("mode count must match tensor dimensions")
+		}
+		flag := uint8(1 << i)
+		for j, mode := range tensor.labels {
+			if mode < 0 || mode >= math.MaxInt32 {
+				return fmt.Errorf("invalid tensor mode: %d", mode)
+			}
+			info, exists := modes[mode]
+			if info.tensors&flag != 0 {
+				return fmt.Errorf("duplicate tensor mode: %d", mode)
+			}
+			if exists && info.extent != tensor.desc.dimensions[j] {
+				return fmt.Errorf("tensor mode %d has mismatched dimensions", mode)
+			}
+			info.extent = tensor.desc.dimensions[j]
+			info.tensors |= flag
+			modes[mode] = info
+		}
+	}
+	for mode, info := range modes {
+		if info.tensors == 4 {
+			return fmt.Errorf("output mode %d is absent from both inputs", mode)
+		}
+		if info.tensors == 1 || info.tensors == 2 {
+			return fmt.Errorf("input-only mode %d is not shared for contraction", mode)
+		}
+	}
+	return nil
+}
 
 // TensorContraction performs general tensor contraction
 func (handle *CuTensorHandle) TensorContraction(
@@ -282,17 +599,22 @@ func (handle *CuTensorHandle) TensorContraction(
 	tensorC *memory.Memory, descC *CuTensorDescriptor, modesC []int,
 	algorithm ContractionAlgorithm) error {
 
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
 	if tensorA == nil || tensorB == nil || tensorC == nil {
 		return fmt.Errorf("tensor pointers cannot be nil")
 	}
 
-	if descA == nil || descB == nil || descC == nil {
-		return fmt.Errorf("tensor descriptors cannot be nil")
+	if err := validateCuTensorContraction(descA, modesA, descB, modesB, descC, modesC); err != nil {
+		return err
 	}
-
-	// Validate contraction modes
-	if len(modesA) != len(descA.dimensions) || len(modesB) != len(descB.dimensions) || len(modesC) != len(descC.dimensions) {
-		return fmt.Errorf("mode count must match tensor dimensions")
+	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
+		return err
+	}
+	if handle.nativeOnly && algorithm != ContractionAlgoDefault {
+		return fmt.Errorf("%w: non-default contraction algorithms are not implemented", ErrCuTensorUnsupported)
 	}
 
 	// Create contraction descriptor
@@ -308,12 +630,14 @@ func (handle *CuTensorHandle) TensorContraction(
 		Algorithm: algorithm,
 		Workspace: handle.workspace,
 	}
-	if handle.native {
-		err := executeNativeTensorContraction(handle, contractionDesc, tensorA, tensorB, tensorC)
+	if handle.useNativeTensorLayouts(descA, descB, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorContraction(handle, contractionDesc, tensorA, tensorB, tensorC)
+		})
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, errCuTensorUnsupported) {
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
 			return err
 		}
 	}
@@ -362,15 +686,27 @@ func (handle *CuTensorHandle) TensorElementwiseAdd(
 	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
 	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) error {
 
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
+		return err
+	}
+	if tensorA == nil || tensorB == nil || tensorC == nil {
+		return fmt.Errorf("tensor pointers cannot be nil")
+	}
 	if !validateTensorCompatibility(descA, descB, descC) {
 		return fmt.Errorf("tensor dimensions are not compatible for element-wise operations")
 	}
-	if handle.native {
-		err := executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, false)
+	if handle.useNativeTensorLayouts(descA, descB, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, false)
+		})
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, errCuTensorUnsupported) {
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
 			return err
 		}
 	}
@@ -384,15 +720,27 @@ func (handle *CuTensorHandle) TensorElementwiseMul(
 	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
 	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) error {
 
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
+		return err
+	}
+	if tensorA == nil || tensorB == nil || tensorC == nil {
+		return fmt.Errorf("tensor pointers cannot be nil")
+	}
 	if !validateTensorCompatibility(descA, descB, descC) {
 		return fmt.Errorf("tensor dimensions are not compatible for element-wise operations")
 	}
-	if handle.native {
-		err := executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, true)
+	if handle.useNativeTensorLayouts(descA, descB, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, true)
+		})
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, errCuTensorUnsupported) {
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
 			return err
 		}
 	}
@@ -408,26 +756,54 @@ func (handle *CuTensorHandle) TensorReduce(
 	beta float64, tensorC *memory.Memory, descC *CuTensorDescriptor,
 	reduceModes []int, reductionOp TensorReduction) error {
 
-	if tensorA == nil || tensorC == nil {
-		return fmt.Errorf("tensor pointers cannot be nil")
+	if err := handle.lockActive(); err != nil {
+		return err
 	}
-
+	defer handle.mu.Unlock()
+	if err := handle.validateNativeStridedDescriptors(descA, descC); err != nil {
+		return err
+	}
+	if tensorA == nil || tensorC == nil || descA == nil || descC == nil {
+		return fmt.Errorf("tensor pointers and descriptors cannot be nil")
+	}
+	if descA.dataType != descC.dataType {
+		return fmt.Errorf("tensor reduction requires matching data types")
+	}
+	if reductionOp < TensorReduceSum || reductionOp > TensorReduceAll {
+		return fmt.Errorf("invalid reduction operation: %d", reductionOp)
+	}
 	if len(reduceModes) == 0 {
 		return fmt.Errorf("must specify at least one reduction mode")
 	}
 
 	// Validate reduction modes
+	reduced := make([]bool, len(descA.dimensions))
 	for _, mode := range reduceModes {
-		if mode < 0 || mode >= len(descA.dimensions) {
+		if mode < 0 || mode >= len(descA.dimensions) || reduced[mode] {
 			return fmt.Errorf("invalid reduction mode: %d", mode)
 		}
+		reduced[mode] = true
 	}
-	if handle.native {
-		err := executeNativeTensorReduce(handle, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+	expected := make([]int, 0, len(descA.dimensions)-len(reduceModes))
+	for i, dim := range descA.dimensions {
+		if !reduced[i] {
+			expected = append(expected, dim)
+		}
+	}
+	if len(expected) == 0 {
+		expected = []int{1}
+	}
+	if !slices.Equal(expected, descC.dimensions) {
+		return fmt.Errorf("reduction output dimensions do not match unreduced dimensions")
+	}
+	if handle.useNativeTensorLayouts(descA, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorReduce(handle, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+		})
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, errCuTensorUnsupported) {
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
 			return err
 		}
 	}
@@ -443,24 +819,27 @@ func (handle *CuTensorHandle) TensorPermute(
 	tensorC *memory.Memory, descC *CuTensorDescriptor,
 	perm []int) error {
 
-	if len(perm) != len(descA.dimensions) {
-		return fmt.Errorf("permutation array length must match tensor dimensions")
+	if err := handle.lockActive(); err != nil {
+		return err
 	}
-
-	// Validate permutation array
-	used := make([]bool, len(perm))
-	for _, p := range perm {
-		if p < 0 || p >= len(perm) || used[p] {
-			return fmt.Errorf("invalid permutation array")
-		}
-		used[p] = true
+	defer handle.mu.Unlock()
+	if err := handle.validateNativeStridedDescriptors(descA, descC); err != nil {
+		return err
 	}
-	if handle.native {
-		err := executeNativeTensorPermute(handle, descA, tensorA, descC, tensorC, perm, alpha)
+	if tensorA == nil || tensorC == nil || descA == nil || descC == nil {
+		return fmt.Errorf("tensor pointers and descriptors cannot be nil")
+	}
+	if err := validateCuTensorPermutation(descA, descC, perm); err != nil {
+		return err
+	}
+	if handle.useNativeTensorLayouts(descA, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorPermute(handle, descA, tensorA, descC, tensorC, perm, alpha)
+		})
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, errCuTensorUnsupported) {
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
 			return err
 		}
 	}
@@ -468,16 +847,116 @@ func (handle *CuTensorHandle) TensorPermute(
 	return executeTensorPermute(descA, tensorA, descC, tensorC, perm, alpha)
 }
 
-// TensorCopy performs tensor copy with potential layout conversion
+// TensorPermuteAsync enqueues a native-only permutation on stream. The stream
+// and buffers remain retained until handle.Synchronize, another handle
+// operation, or Destroy completes. Synchronize even after a launch error.
+// A subsequent operation on this handle waits for the previous one.
+func (handle *CuTensorHandle) TensorPermuteAsync(
+	stream *streams.NativeStream, alpha float64,
+	tensorA *memory.Memory, descA *CuTensorDescriptor,
+	tensorC *memory.Memory, descC *CuTensorDescriptor, perm []int) error {
+
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if !handle.nativeOnly {
+		return fmt.Errorf("%w: asynchronous permutation requires a native-only handle", ErrCuTensorUnsupported)
+	}
+	if stream == nil || tensorA == nil || tensorC == nil || descA == nil || descC == nil {
+		return fmt.Errorf("stream, tensor pointers and descriptors cannot be nil")
+	}
+	if stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream device does not match cuTENSOR handle device")
+	}
+	if err := validateCuTensorPermutation(descA, descC, perm); err != nil {
+		return err
+	}
+	return handle.runNative(func() error {
+		return executeNativeTensorPermuteAsync(handle, stream, descA, tensorA, descC, tensorC, perm, alpha)
+	})
+}
+
+func validateCuTensorPermutation(descA, descC *CuTensorDescriptor, perm []int) error {
+	if descA.dataType != descC.dataType {
+		return fmt.Errorf("tensor permutation requires matching data types")
+	}
+	if len(perm) != len(descA.dimensions) {
+		return fmt.Errorf("permutation array length must match tensor dimensions")
+	}
+	if len(descC.dimensions) != len(perm) {
+		return fmt.Errorf("permutation output rank must match input rank")
+	}
+	used := make([]bool, len(perm))
+	for i, p := range perm {
+		if p < 0 || p >= len(perm) || used[p] {
+			return fmt.Errorf("invalid permutation array")
+		}
+		if descC.dimensions[p] != descA.dimensions[i] {
+			return fmt.Errorf("permutation output dimensions do not match input")
+		}
+		used[p] = true
+	}
+	return nil
+}
+
+// TensorCopy copies values in logical row-major order, reshaping and converting
+// layouts when the descriptors have the same element count and data type.
+// Native copies require equal shapes and distinct buffers.
 func (handle *CuTensorHandle) TensorCopy(
 	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
 	tensorC *memory.Memory, descC *CuTensorDescriptor) error {
 
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if err := handle.validateNativeStridedDescriptors(descA, descC); err != nil {
+		return err
+	}
+	if tensorA == nil || tensorC == nil || descA == nil || descC == nil {
+		return fmt.Errorf("tensor pointers and descriptors cannot be nil")
+	}
+	if descA.dataType != descC.dataType {
+		return fmt.Errorf("tensor copy requires matching data types")
+	}
 	if !validateTensorSameSize(descA, descC) {
 		return fmt.Errorf("tensors must have the same total size for copy operation")
 	}
+	if handle.native && handle.nativeOnly && slices.Equal(descA.dimensions, descC.dimensions) && tensorA.Ptr() != tensorC.Ptr() {
+		perm := make([]int, len(descA.dimensions))
+		for i := range perm {
+			perm[i] = i
+		}
+		return handle.runNative(func() error {
+			return executeNativeTensorPermute(handle, descA, tensorA, descC, tensorC, perm, alpha)
+		})
+	}
+	if handle.nativeOnly {
+		return errCuTensorUnsupported
+	}
 
 	return executeTensorCopy(descA, tensorA, descC, tensorC, alpha)
+}
+
+// TensorCopyAsync enqueues a native-only equal-shape copy or layout conversion
+// on stream. Its synchronization and retention rules match TensorPermuteAsync.
+func (handle *CuTensorHandle) TensorCopyAsync(
+	stream *streams.NativeStream, alpha float64,
+	tensorA *memory.Memory, descA *CuTensorDescriptor,
+	tensorC *memory.Memory, descC *CuTensorDescriptor) error {
+
+	if descA == nil || descC == nil {
+		return fmt.Errorf("tensor descriptors cannot be nil")
+	}
+	if !slices.Equal(descA.dimensions, descC.dimensions) {
+		return fmt.Errorf("%w: asynchronous copy requires equal shapes", ErrCuTensorUnsupported)
+	}
+	perm := make([]int, len(descA.dimensions))
+	for i := range perm {
+		perm[i] = i
+	}
+	return handle.TensorPermuteAsync(stream, alpha, tensorA, descA, tensorC, descC, perm)
 }
 
 // Plan-based Execution for Optimization
@@ -489,20 +968,47 @@ func (handle *CuTensorHandle) CreateContractionPlan(
 	descC *CuTensorDescriptor, modesC []int,
 	algorithm ContractionAlgorithm) (*TensorPlan, error) {
 
+	if err := handle.lockActive(); err != nil {
+		return nil, err
+	}
+	defer handle.mu.Unlock()
+	if err := validateCuTensorContraction(descA, modesA, descB, modesB, descC, modesC); err != nil {
+		return nil, err
+	}
+	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
+		return nil, err
+	}
+	if handle.nativeOnly && algorithm != ContractionAlgoDefault {
+		return nil, fmt.Errorf("%w: non-default contraction algorithms are not implemented", ErrCuTensorUnsupported)
+	}
 	// Generate plan key for caching
 	planKey := generatePlanKey(descA, descB, descC, modesA, modesB, modesC, algorithm)
 
 	// Check if plan exists in cache
 	if cachedPlan, exists := handle.planCache[planKey]; exists {
-		return cachedPlan, nil
+		if cachedPlan.handle != nil || cachedPlan.nativeHandle != 0 {
+			return cachedPlan, nil
+		}
+		if cachedPlan.nativeOpDesc != 0 || cachedPlan.nativePlanPref != 0 || cachedPlan.nativeDescA != 0 || cachedPlan.nativeDescB != 0 || cachedPlan.nativeDescC != 0 {
+			return nil, fmt.Errorf("cached tensor plan cleanup is incomplete")
+		}
+		delete(handle.planCache, planKey)
 	}
-	if handle.native {
-		plan, err := createNativeContractionPlan(handle, descA, modesA, descB, modesB, descC, modesC, algorithm)
+	if handle.useNativeTensorLayouts(descA, descB, descC) {
+		var plan *TensorPlan
+		err := handle.runNative(func() error {
+			var planErr error
+			plan, planErr = createNativeContractionPlan(handle, descA, modesA, descB, modesB, descC, modesC, algorithm)
+			return planErr
+		})
 		if err == nil {
 			handle.planCache[planKey] = plan
 			return plan, nil
 		}
-		if !errors.Is(err, errCuTensorUnsupported) {
+		if plan != nil {
+			return nil, errors.Join(err, plan.destroyLocked())
+		}
+		if handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
 			return nil, err
 		}
 	}
@@ -524,6 +1030,7 @@ func createDeterministicContractionPlan(
 	}
 
 	plan := &TensorPlan{
+		owner:     handle,
 		handle:    planHandle,
 		operation: TensorOpContraction,
 		algorithm: algorithm,
@@ -556,8 +1063,18 @@ func (handle *CuTensorHandle) ExecuteContractionPlan(
 	beta float64,
 	tensorC *memory.Memory) error {
 
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
 	if plan == nil {
 		return fmt.Errorf("invalid or destroyed plan")
+	}
+	if plan.owner != handle {
+		return fmt.Errorf("contraction plan belongs to a different cuTENSOR handle")
+	}
+	if tensorA == nil || tensorB == nil || tensorC == nil {
+		return fmt.Errorf("tensor pointers cannot be nil")
 	}
 	if plan.handle == nil {
 		if !plan.native || plan.nativeHandle == 0 {
@@ -565,11 +1082,19 @@ func (handle *CuTensorHandle) ExecuteContractionPlan(
 		}
 	}
 	if handle.native && plan.native {
-		return executeNativeContractionPlan(handle, plan, alpha, tensorA, tensorB, beta, tensorC)
+		err := handle.runNative(func() error {
+			return executeNativeContractionPlan(handle, plan, alpha, tensorA, tensorB, beta, tensorC)
+		})
+		if err == nil {
+			return nil
+		}
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
+			return err
+		}
 	}
 
 	// Ensure workspace is large enough
-	if plan.workspaceSize > 0 && (handle.workspace == nil || handle.workspace.Size() < plan.workspaceSize) {
+	if !plan.native && plan.workspaceSize > 0 && (handle.workspace == nil || handle.workspace.Size() < plan.workspaceSize) {
 		// Reallocate larger workspace
 		if handle.workspace != nil {
 			handle.workspace.Free()
@@ -648,6 +1173,9 @@ func calculateTensorElements(desc *CuTensorDescriptor) int {
 
 // validateTensorCompatibility checks if tensors are compatible for element-wise operations
 func validateTensorCompatibility(descA, descB, descC *CuTensorDescriptor) bool {
+	if descA == nil || descB == nil || descC == nil || descA.dataType != descB.dataType || descA.dataType != descC.dataType {
+		return false
+	}
 	// Check if all tensors have same dimensions
 	if len(descA.dimensions) != len(descB.dimensions) || len(descB.dimensions) != len(descC.dimensions) {
 		return false
@@ -714,8 +1242,12 @@ func getContractionKernelName(algorithm ContractionAlgorithm) string {
 // generatePlanKey generates a unique key for plan caching
 func generatePlanKey(descA, descB, descC *CuTensorDescriptor, modesA, modesB, modesC []int, algorithm ContractionAlgorithm) string {
 	return fmt.Sprintf("plan_%v_%v_%v_%v_%v_%v_%d",
-		descA.dimensions, descB.dimensions, descC.dimensions,
+		tensorPlanDescriptorKey(descA), tensorPlanDescriptorKey(descB), tensorPlanDescriptorKey(descC),
 		modesA, modesB, modesC, algorithm)
+}
+
+func tensorPlanDescriptorKey(desc *CuTensorDescriptor) string {
+	return fmt.Sprintf("%d:%d:%v:%v:%d:%d", desc.dataType, desc.layout, desc.dimensions, desc.strides, desc.baseOffset, desc.alignReq)
 }
 
 // calculateOptimalWorkspaceSize calculates the optimal workspace size for an operation
@@ -753,19 +1285,27 @@ func estimateContractionTime(descA, descB, descC *CuTensorDescriptor, algorithm 
 
 // calculateMemoryRequirement calculates total memory requirement for tensors
 func calculateMemoryRequirement(descA, descB, descC *CuTensorDescriptor) int64 {
-	sizeA := int64(calculateTensorElements(descA) * getTensorDataTypeSize(descA.dataType))
-	sizeB := int64(calculateTensorElements(descB) * getTensorDataTypeSize(descB.dataType))
-	sizeC := int64(calculateTensorElements(descC) * getTensorDataTypeSize(descC.dataType))
+	sizeA := tensorStorageBytes(descA)
+	sizeB := tensorStorageBytes(descB)
+	sizeC := tensorStorageBytes(descC)
 
 	return sizeA + sizeB + sizeC
 }
 
 // Destroy cleans up cuTENSOR handle resources
 func (handle *CuTensorHandle) Destroy() error {
+	if handle == nil {
+		return fmt.Errorf("nil cuTENSOR handle")
+	}
+	handle.mu.Lock()
+	defer handle.mu.Unlock()
+	if err := handle.drainNativeWork(); err != nil {
+		return err
+	}
 	// Free plan cache
 	for _, plan := range handle.planCache {
 		if plan != nil {
-			if err := plan.Destroy(); err != nil {
+			if err := plan.destroyLocked(); err != nil {
 				return err
 			}
 		}
@@ -773,26 +1313,32 @@ func (handle *CuTensorHandle) Destroy() error {
 	handle.planCache = make(map[string]*TensorPlan)
 
 	if handle.nativeHandle != 0 {
-		if err := destroyNativeCuTensorHandle(handle); err != nil {
+		if err := internal.RunOnDevice(handle.deviceID, func() error { return destroyNativeCuTensorHandle(handle) }); err != nil {
 			return err
 		}
 	}
 
 	// Free workspace
 	if handle.workspace != nil {
-		handle.workspace.Free()
+		if err := handle.workspace.Free(); err != nil {
+			return fmt.Errorf("free cuTENSOR workspace: %w", err)
+		}
 		handle.workspace = nil
 	}
 
 	// Free stream handle
 	if handle.streamHandle != nil {
-		handle.streamHandle.Free()
+		if err := handle.streamHandle.Free(); err != nil {
+			return fmt.Errorf("free cuTENSOR stream handle: %w", err)
+		}
 		handle.streamHandle = nil
 	}
 
 	// Free main handle
 	if handle.handle != nil {
-		handle.handle.Free()
+		if err := handle.handle.Free(); err != nil {
+			return fmt.Errorf("free cuTENSOR handle: %w", err)
+		}
 		handle.handle = nil
 	}
 
@@ -974,11 +1520,42 @@ func executeTensorPermute(descA *CuTensorDescriptor, tensorA *memory.Memory, des
 }
 
 func executeTensorCopy(descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha float64) error {
-	identity := make([]int, len(descA.dimensions))
-	for index := range identity {
-		identity[index] = index
+	count := calculateTensorElements(descA)
+	switch descA.dataType {
+	case TensorFloat32:
+		input, err := readMathFloat32Memory(tensorA, count)
+		if err != nil {
+			return err
+		}
+		return writeMathFloat32Memory(tensorC, reshapeTensorCopy(input, descA, descC, alpha))
+	case TensorFloat64:
+		input, err := readMathFloat64Memory(tensorA, count)
+		if err != nil {
+			return err
+		}
+		return writeMathFloat64Memory(tensorC, reshapeTensorCopy(input, descA, descC, alpha))
+	default:
+		return fmt.Errorf("cuTENSOR deterministic copy supports TensorFloat32 and TensorFloat64, got %d", descA.dataType)
 	}
-	return executeTensorPermute(descA, tensorA, descC, tensorC, identity, alpha)
+}
+
+func reshapeTensorCopy[T float32 | float64](input []T, descA, descC *CuTensorDescriptor, alpha float64) []T {
+	output := make([]T, len(input))
+	for i := range input {
+		src := rowMajorTensorIndex(descA, i)
+		dst := rowMajorTensorIndex(descC, i)
+		output[dst] = T(alpha * float64(input[src]))
+	}
+	return output
+}
+
+func rowMajorTensorIndex(desc *CuTensorDescriptor, linear int) int {
+	offset := 0
+	for i := len(desc.dimensions) - 1; i >= 0; i-- {
+		offset += (linear % desc.dimensions[i]) * desc.strides[i]
+		linear /= desc.dimensions[i]
+	}
+	return offset / getTensorDataTypeSize(desc.dataType)
 }
 
 func executeTensorContraction(desc *ContractionDescriptor, tensorA, tensorB, tensorC *memory.Memory) error {
@@ -1222,12 +1799,26 @@ func containsInt(values []int, target int) bool {
 
 // Destroy destroys a tensor plan and frees its resources
 func (plan *TensorPlan) Destroy() error {
+	if plan == nil || plan.owner == nil {
+		return fmt.Errorf("invalid tensor plan")
+	}
+	plan.owner.mu.Lock()
+	defer plan.owner.mu.Unlock()
+	if err := plan.owner.drainNativeWork(); err != nil {
+		return err
+	}
+	return plan.destroyLocked()
+}
+
+func (plan *TensorPlan) destroyLocked() error {
 	if plan.handle != nil {
-		plan.handle.Free()
+		if err := plan.handle.Free(); err != nil {
+			return fmt.Errorf("free tensor plan: %w", err)
+		}
 		plan.handle = nil
 	}
 	if plan.nativeHandle != 0 || plan.nativeOpDesc != 0 || plan.nativePlanPref != 0 || plan.nativeDescA != 0 || plan.nativeDescB != 0 || plan.nativeDescC != 0 {
-		if err := destroyNativeTensorPlan(plan); err != nil {
+		if err := internal.RunOnDevice(plan.owner.deviceID, func() error { return destroyNativeTensorPlan(plan) }); err != nil {
 			return err
 		}
 	}
@@ -1277,14 +1868,15 @@ func SimpleContraction(
 	for i := range modesB {
 		modesB[i] = len(dimA) + i
 	}
-	for i := range modesC {
-		modesC[i] = i
-	}
-
 	// Contract last mode of A with first mode of B
 	if len(dimA) > 0 && len(dimB) > 0 {
 		modesB[0] = modesA[len(modesA)-1]
 	}
+	if len(modesC) != len(modesA)+len(modesB)-2 {
+		return fmt.Errorf("output rank must match uncontracted input modes")
+	}
+	copy(modesC, modesA[:len(modesA)-1])
+	copy(modesC[len(modesA)-1:], modesB[1:])
 
 	return handle.TensorContraction(
 		alpha, tensorA, descA, modesA,

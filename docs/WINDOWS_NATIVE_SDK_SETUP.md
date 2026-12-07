@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\setup_windows_cuda_import_libs_auto.p
    selects matching CUDA-major DLL directories:
 
 ```powershell
-.\run_hardware_mode.ps1 -Command go test -tags cuda ./libraries
+.\run_hardware_mode.ps1 -Command @('go','test','-tags','cuda','./libraries')
 ```
 
 5. If that succeeds, retry the broader CUDA-tagged test/build targets.

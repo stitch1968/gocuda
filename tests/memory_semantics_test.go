@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 	"testing"
 	"unsafe"
@@ -9,6 +10,91 @@ import (
 	cuda "github.com/stitch1968/gocuda"
 	"github.com/stitch1968/gocuda/memory"
 )
+
+func TestMemoryCopyDeviceToDeviceN(t *testing.T) {
+	pairs := [][2]memory.Type{
+		{memory.TypeHost, memory.TypeHost},
+		{memory.TypeHost, memory.TypeDeviceOnly},
+		{memory.TypeDeviceOnly, memory.TypeHost},
+		{memory.TypeDeviceOnly, memory.TypeDevice},
+		{memory.TypePinned, memory.TypeDeviceOnly},
+	}
+	for _, pair := range pairs {
+		t.Run(fmt.Sprintf("%d-to-%d", pair[0], pair[1]), func(t *testing.T) {
+			src, err := memory.AllocWithTypeAndStream(nil, 8, pair[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := src.Free(); err != nil {
+					t.Error(err)
+				}
+			})
+			dst, err := memory.AllocWithTypeAndStream(nil, 8, pair[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := dst.Free(); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := memory.CopyHostToDevice(src, []byte{1, 2, 3, 4, 5, 6, 7, 8}); err != nil {
+				t.Fatal(err)
+			}
+			if err := memory.CopyHostToDevice(dst, bytes.Repeat([]byte{9}, 8)); err != nil {
+				t.Fatal(err)
+			}
+			for _, size := range []int64{-1, 9} {
+				if err := memory.CopyDeviceToDeviceN(dst, src, size); err == nil {
+					t.Fatalf("expected size %d to fail", size)
+				}
+			}
+			if err := memory.CopyDeviceToDeviceN(dst, src, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := memory.CopyDeviceToDeviceN(dst, src, 3); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, 8)
+			if err := memory.CopyDeviceToHost(got, dst); err != nil {
+				t.Fatal(err)
+			}
+			want := []byte{1, 2, 3, 9, 9, 9, 9, 9}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			if err := memory.CopyDeviceToDeviceN(nil, src, 0); err == nil {
+				t.Fatal("expected nil destination to fail")
+			}
+			if err := src.Free(); err != nil {
+				t.Fatal(err)
+			}
+			if err := memory.CopyDeviceToDeviceN(dst, src, 0); err == nil {
+				t.Fatal("expected freed source to fail even for an empty copy")
+			}
+		})
+	}
+}
+
+func TestMemoryCopyDeviceToDeviceNChecksBothBounds(t *testing.T) {
+	short, err := memory.Alloc(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer short.Free()
+	long, err := memory.Alloc(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer long.Free()
+	if err := memory.CopyDeviceToDeviceN(short, long, 5); err == nil {
+		t.Fatal("expected oversized destination copy to fail")
+	}
+	if err := memory.CopyDeviceToDeviceN(long, short, 5); err == nil {
+		t.Fatal("expected oversized source copy to fail")
+	}
+}
 
 func TestMemoryRetentionPreventsFree(t *testing.T) {
 	mem, err := memory.Alloc(16)

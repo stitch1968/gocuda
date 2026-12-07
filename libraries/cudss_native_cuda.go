@@ -315,8 +315,8 @@ func solveNativeDSS(handle *DSSHandle, b, x *memory.Memory, nrhs int, retained [
 	}
 	for rhs := 0; rhs < nrhs; rhs++ {
 		start := rhs * handle.n
-		current, err := dssSolutionDiagnostics(handle.dense, handle.n,
-			xValues[start:start+handle.n], resources.b.values[start:start+handle.n], handle.det)
+		current, err := handle.solutionDiagnostics(
+			xValues[start:start+handle.n], resources.b.values[start:start+handle.n])
 		if err != nil {
 			return nil, false, err
 		}

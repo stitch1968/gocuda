@@ -378,7 +378,7 @@ func CudaMemcpy(dst, src unsafe.Pointer, count int64, kind int) error {
 	return CudaMemcpyOnDevice(dst, src, count, kind, 0)
 }
 
-// CudaMemcpyOnDevice performs CUDA memory copy after selecting a specific device.
+// CudaMemcpyOnDevice completes a CUDA memory copy on the selected device.
 func CudaMemcpyOnDevice(dst, src unsafe.Pointer, count int64, kind int, deviceID int) error {
 	if !ShouldUseCuda() {
 		return fmt.Errorf("CUDA not available")
@@ -387,6 +387,9 @@ func CudaMemcpyOnDevice(dst, src unsafe.Pointer, count int64, kind int, deviceID
 		status := C.cudaMemcpy_Internal(dst, src, C.size_t(count), C.int(kind))
 		if status != 0 {
 			return fmt.Errorf("cudaMemcpy failed with error code %d", status)
+		}
+		if status := C.cudaDefaultStreamSynchronize_Internal(); status != 0 {
+			return fmt.Errorf("cudaMemcpy synchronization failed with error code %d", status)
 		}
 		return nil
 	})

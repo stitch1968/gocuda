@@ -28,9 +28,9 @@ var errThrustUnsupported = errors.New("thrust native path unsupported for reques
 type ExecutionPolicy int
 
 const (
-	PolicyDevice ExecutionPolicy = iota // Execute on GPU
+	PolicyDevice ExecutionPolicy = iota // Prefer device-oriented paths; algorithms may run on the host
 	PolicyHost                          // Execute on CPU
-	PolicyCuda                          // CUDA-specific optimizations
+	PolicyCuda                          // Prefer CUDA-oriented paths; algorithms may run on the host
 )
 
 // CreateThrustContext creates a new Thrust context
@@ -112,7 +112,7 @@ func (ctx *ThrustContext) SortByKey(keys, values *memory.Memory, n int, policy E
 	return thrustWriteValues(values, associatedValues)
 }
 
-// Reduce performs parallel reduction
+// Reduce sums the input values starting with initValue.
 func (ctx *ThrustContext) Reduce(data *memory.Memory, n int, initValue float32, policy ExecutionPolicy) (float32, error) {
 	if ctx != nil && ctx.native && policy != PolicyHost {
 		result, err := executeNativeThrustReduce(data, n, initValue)
@@ -402,6 +402,9 @@ func (ctx *ThrustContext) CopyIf(src, dst *memory.Memory, n int, predicate strin
 
 // Fill fills memory with specified value
 func (ctx *ThrustContext) Fill(data *memory.Memory, n int, value float32, policy ExecutionPolicy) error {
+	if err := validateThrustOutput(data, n); err != nil {
+		return err
+	}
 	if ctx != nil && ctx.native && policy != PolicyHost {
 		err := executeNativeThrustFill(data, n, value)
 		if err == nil {
@@ -420,6 +423,9 @@ func (ctx *ThrustContext) Fill(data *memory.Memory, n int, value float32, policy
 
 // Generate fills memory using generator function
 func (ctx *ThrustContext) Generate(data *memory.Memory, n int, generator string, policy ExecutionPolicy) error {
+	if err := validateThrustOutput(data, n); err != nil {
+		return err
+	}
 	if ctx != nil && ctx.native && policy != PolicyHost {
 		err := executeNativeThrustGenerate(data, n, generator)
 		if err == nil {
@@ -629,6 +635,19 @@ func thrustReadValues(mem *memory.Memory, n int) ([]float32, error) {
 		return nil, fmt.Errorf("number of elements must be positive")
 	}
 	return readMathFloat32Memory(mem, n)
+}
+
+func validateThrustOutput(mem *memory.Memory, n int) error {
+	if mem == nil {
+		return fmt.Errorf("memory cannot be nil")
+	}
+	if n < 0 {
+		return fmt.Errorf("number of elements must be non-negative: %d", n)
+	}
+	if uint64(n) > uint64(mem.Size())/4 {
+		return fmt.Errorf("allocation too small for %d requested elements", n)
+	}
+	return nil
 }
 
 func thrustWriteValues(mem *memory.Memory, values []float32) error {

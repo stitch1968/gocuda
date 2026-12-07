@@ -1,13 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"unsafe"
 
 	cuda "github.com/stitch1968/gocuda"
 	"github.com/stitch1968/gocuda/libraries"
 	"github.com/stitch1968/gocuda/memory"
+	"github.com/stitch1968/gocuda/streams"
 )
 
 func main() {
@@ -32,8 +35,126 @@ func main() {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
+	if err := smokeCuTensor(); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+	if err := smokeNativeAlgorithms(); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
 
 	fmt.Println("GoCUDA native smoke passed")
+}
+
+func smokeCuTensor() (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("cuTENSOR smoke: %w", err)
+		}
+	}()
+	input, err := memory.AllocDeviceOnlyOnDevice(4*4, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, input.Free()) }()
+	output, err := memory.AllocDeviceOnlyOnDevice(4, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, output.Free()) }()
+	handle, err := libraries.CreateNativeCuTensorHandleOnDevice(0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, handle.Destroy()) }()
+	inputDesc, err := libraries.CreateCuTensorDescriptor(libraries.TensorFloat32, []int{2, 2}, libraries.TensorLayoutRowMajor)
+	if err != nil {
+		return err
+	}
+	outputDesc, err := libraries.CreateCuTensorDescriptor(libraries.TensorFloat32, []int{1}, libraries.TensorLayoutRowMajor)
+	if err != nil {
+		return err
+	}
+	if err := copyFloat32ToDevice(input, []float32{3, 4, 0, 0}); err != nil {
+		return err
+	}
+	if err := handle.TensorReduce(1, input, inputDesc, 0, output, outputDesc, []int{0, 1}, libraries.TensorReduceSum); err != nil {
+		return err
+	}
+	result, err := copyFloat32FromDevice(output, 1)
+	if err != nil {
+		return err
+	}
+	if result[0] != 7 {
+		return fmt.Errorf("full sum = %v, want 7", result[0])
+	}
+	if err := handle.TensorReduce(1, input, inputDesc, 0, output, outputDesc, []int{0, 1}, libraries.TensorReduceNorm2); err != nil {
+		return err
+	}
+	result, err = copyFloat32FromDevice(output, 1)
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(float64(result[0])) || math.Abs(float64(result[0]-5)) > 1e-6 {
+		return fmt.Errorf("full L2 = %v, want 5", result[0])
+	}
+	return nil
+}
+
+func smokeNativeAlgorithms() (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("native algorithm smoke: %w", err)
+		}
+	}()
+	a, err := memory.AllocDeviceOnlyOnDevice(12, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, a.Free()) }()
+	b, err := memory.AllocDeviceOnlyOnDevice(12, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, b.Free()) }()
+	output, err := memory.AllocDeviceOnlyOnDevice(12, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, output.Free()) }()
+	stream, err := streams.NewNativeStream(0, streams.StreamNonBlocking)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, stream.Close()) }()
+	ctx, err := libraries.CreateNativeThrustContextOnDevice(0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, ctx.Close()) }()
+	if err := copyFloat32ToDevice(a, []float32{1, 2, 3}); err != nil {
+		return err
+	}
+	if err := copyFloat32ToDevice(b, []float32{4, 5, 6}); err != nil {
+		return err
+	}
+	if err := ctx.TransformAdd(stream, a, b, output, 3); err != nil {
+		return err
+	}
+	if err := stream.Synchronize(); err != nil {
+		return err
+	}
+	result, err := copyFloat32FromDevice(output, 3)
+	if err != nil {
+		return err
+	}
+	for i, want := range []float32{5, 7, 9} {
+		if result[i] != want {
+			return fmt.Errorf("addition[%d] = %v, want %v", i, result[i], want)
+		}
+	}
+	return nil
 }
 
 func smokeCuFFT() error {

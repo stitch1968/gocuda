@@ -34,6 +34,7 @@ var (
 	CopyHostToDevice                 = memory.CopyHostToDevice
 	CopyDeviceToHost                 = memory.CopyDeviceToHost
 	CopyDeviceToDevice               = memory.CopyDeviceToDevice
+	CopyDeviceToDeviceN              = memory.CopyDeviceToDeviceN
 	CopyDeviceToDevicePeer           = memory.CopyDeviceToDevicePeer
 	CopyHostToDeviceWithStream       = memory.CopyHostToDeviceWithStream
 	CopyDeviceToHostWithStream       = memory.CopyDeviceToHostWithStream

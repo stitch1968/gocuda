@@ -20,7 +20,7 @@ See [runtime boundaries](docs/LIBRARY_RUNTIME_BOUNDARIES.md).
 - **🎲 cuRAND** - Native cuRAND backend in CUDA mode with simulation fallback in non-CUDA runtime mode
 - **🕸️ cuSPARSE** - Native CSR/COO SpMV, single and batched sparse-dense multiplication, triangular solve, dense conversions and sparse multiplication; other sparse operations currently execute on the host
 - **🔧 cuSOLVER** - Native cuSOLVER backend and CPU numerical decompositions for simulation
-- **⚡ Thrust** - Algorithm wrapper with selected native paths and Go fallbacks
+- **⚡ Thrust** - Go algorithm wrapper with CUDA runtime transfers where applicable
 - **🌊 cuFFT** - Native cuFFT backend in CUDA mode with simulation fallback in non-CUDA runtime mode
 - **🧠 cuDNN** - Selected native and Go tensor operations
 - **📸 nvJPEG** - Selected native and Go JPEG operations
@@ -86,10 +86,11 @@ go run ./cmd/gocuda-verify-toolkit
 go run ./cmd/gocuda-verify-production
 ```
 
-For native-library smoke validation on a CUDA-capable machine:
+For native-library smoke validation on a CUDA-capable machine (cuFFT, cuRAND,
+cuSPARSE, cuTENSOR/cuBLAS reductions, and native GPU addition):
 
 ```bash
-go run ./cmd/gocuda-native-smoke
+go run -tags cuda ./cmd/gocuda-native-smoke
 ```
 
 ## Installation
@@ -124,6 +125,7 @@ go build ./...
 - Run `powershell -ExecutionPolicy Bypass -File verify_windows_cuda_native_env.ps1` to see which required and optional native backlog headers, DLLs, and import libraries are installed before attempting `go test -tags cuda ./...`
 - Follow [docs/WINDOWS_NATIVE_SDK_SETUP.md](docs/WINDOWS_NATIVE_SDK_SETUP.md) for the concrete Windows SDK installation checklist keyed to the files this machine is still missing
 - Native cuDNN, Thrust context/copy/fill/generate, nvJPEG, nvJPEG2000, CUTLASS GEMM/Rank2k/Trmm, cuDSS, AmgX, and cuTENSOR execution are wired for CUDA-tagged builds; Windows requires generated `lib_mingw\libcudnn.a`, `lib_mingw\libnvjpeg.a`, `lib_mingw\libnvjpeg2k.a`, `lib_mingw\libcublas.a`, `lib_mingw\libcudss.a`, `lib_mingw\libamgxsh.a`, and `lib_mingw\libcutensor.a` before those native paths can link
+- The separate `CreateNativeThrustContextOnDevice` API provides native-only float32 addition, sum, scans, count/find, equality selection/partition and baseline sort, plus uint32 set intersection/difference, using GoCUDA kernels; legacy Thrust-style algorithms remain host-backed. See [runtime boundaries](docs/LIBRARY_RUNTIME_BOUNDARIES.md) for limitations.
 
 ### Quick Verification
 Test that everything works correctly:
@@ -177,6 +179,35 @@ build.bat cuda
 build.bat nocuda demo
 ```
 ## Quick Start
+
+### Native vector addition
+
+With a CUDA-tagged build and a compatible GPU, this explicitly executes a
+native kernel and returns an error rather than falling back to the CPU:
+
+```go
+package main
+
+import (
+    "fmt"
+    "log"
+
+    cuda "github.com/stitch1968/gocuda"
+)
+
+func main() {
+    result, err := cuda.SimpleVectorAddNative(0, []float32{1, 2}, []float32{3, 4})
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(result) // [4 6]
+}
+```
+
+`SimpleMatrixMultiplyNative` provides the same native-only behavior for
+row-major matrices. These convenience functions allocate and synchronize per
+call; use `kernels.NativeOps` with reusable buffers and streams for repeated
+work. The existing simple operations remain host-based.
 
 ### 🚀 Comprehensive CUDA Libraries Demo
 

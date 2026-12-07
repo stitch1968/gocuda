@@ -104,6 +104,116 @@ func TestCuDSSSolutionDiagnostics(t *testing.T) {
 	}
 }
 
+func TestCuDSSSparseDiagnosticsMatchDense(t *testing.T) {
+	values, err := memory.Alloc(5 * 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer values.Free()
+	if err := writeMathFloat64Memory(values, []float64{2, 1, 3, 4, 5}); err != nil {
+		t.Fatal(err)
+	}
+	offsets := []int32{0, 2, 4, 5}
+	columns := []int32{1, 0, 0, 1, 2}
+	for _, symmetry := range []bool{false, true} {
+		matrix := &DSSMatrix{n: 3, nnz: 5, values: values, symmetry: symmetry}
+		snapshot, err := newDSSSparseDiagnostics(matrix, offsets, columns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dense := []float64{1, 2, 0, 3, 4, 0, 0, 0, 5}
+		if symmetry {
+			dense[1] = 3
+		}
+		x, b := []float64{1, 2, -1}, []float64{5, 12, -4}
+		want, err := dssSolutionDiagnostics(dense, 3, x, b, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := snapshot.solutionDiagnostics(3, x, b, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Residual != want.Residual || got.BackwardError != want.BackwardError ||
+			got.ComponentwiseError != want.ComponentwiseError {
+			t.Fatalf("symmetry %v: got %+v, want %+v", symmetry, got, want)
+		}
+		if _, err := snapshot.solutionDiagnostics(3, []float64{math.Inf(1), 0, 0}, b, 0); err == nil {
+			t.Fatal("expected non-finite solution to fail")
+		}
+		snapshot.values[0] = math.NaN()
+		if _, err := snapshot.solutionDiagnostics(3, x, b, 0); err == nil {
+			t.Fatal("expected non-finite sparse matrix to fail")
+		}
+	}
+}
+
+func TestCuDSSSkipDeterminant(t *testing.T) {
+	allocate := func(size int64) *memory.Memory {
+		t.Helper()
+		buffer, err := memory.Alloc(size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := buffer.Free(); err != nil {
+				t.Error(err)
+			}
+		})
+		return buffer
+	}
+	rows, columns, values, rhs, output := allocate(8), allocate(4), allocate(4), allocate(4), allocate(4)
+	if err := writeInt32Memory(rows, []int32{0, 1}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeInt32Memory(columns, []int32{0}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMathFloat32Memory(values, []float32{2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMathFloat32Memory(rhs, []float32{6}); err != nil {
+		t.Fatal(err)
+	}
+	matrix, err := CreateDSSMatrix(1, 1, rows, columns, values, DSSMatrixFormatCSR, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := matrix.Destroy(); err != nil {
+			t.Error(err)
+		}
+	})
+	handle, err := CreateDSSHandle(DSSConfig{SkipDeterminant: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Destroy(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := handle.Analyze(matrix); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Factor(matrix); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle.GetDeterminant(); !errors.Is(err, ErrDSSDeterminantUnavailable) {
+		t.Fatalf("determinant error = %v", err)
+	}
+	info, err := handle.Solve(rhs, output, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := readMathFloat32Memory(output, 1)
+	if err != nil || result[0] != 3 || !math.IsNaN(info.Determinant) || info.Residual != 0 {
+		t.Fatalf("solution = %v, info = %+v, error = %v", result, info, err)
+	}
+	if handle.native && (handle.dense != nil || handle.sparseDiagnostics == nil) {
+		t.Fatal("native sparse mode must not retain a dense matrix")
+	}
+}
 func TestCuDSSUnavailableInertiaAndNonfiniteDiagnostics(t *testing.T) {
 	for _, factorization := range []DSSFactorization{DSSFactorizationLDLT, DSSFactorizationCholesky} {
 		handle := &DSSHandle{factored: true, config: DSSConfig{Factorization: factorization}}

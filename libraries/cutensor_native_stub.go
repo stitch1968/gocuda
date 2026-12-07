@@ -2,7 +2,10 @@
 
 package libraries
 
-import "github.com/stitch1968/gocuda/memory"
+import (
+	"github.com/stitch1968/gocuda/memory"
+	"github.com/stitch1968/gocuda/streams"
+)
 
 func cutensorNativeAvailable() bool {
 	return false
@@ -25,6 +28,10 @@ func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor
 }
 
 func executeNativeTensorPermute(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, perm []int, alpha float64) error {
+	return errCuTensorUnsupported
+}
+
+func executeNativeTensorPermuteAsync(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, perm []int, alpha float64) error {
 	return errCuTensorUnsupported
 }
 

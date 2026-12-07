@@ -28,7 +28,12 @@ not guarantee that a particular operation runs on the GPU.
   use the default build without the `cuda` tag.
 - Legacy `Copy*WithStream` helpers are blocking copies and do not order work
   on the supplied host queue. Use `NativeStream.CopyAsync` with pinned buffers
-  for actual CUDA stream ordering.
+  for actual CUDA stream ordering. Blocking same-device CUDA copies complete
+  their default-stream transfer before returning; callers must still order
+  earlier work submitted to nonblocking streams before starting a copy.
+- `CopyDeviceToDeviceN` copies exactly the requested byte count and rejects
+  sizes outside either allocation. Like `CopyDeviceToDevice`, it is blocking
+  and requires explicit peer-copy APIs for cross-device CUDA allocations.
 - Memory pools accept only unretained legacy `TypeDevice` allocations on their
   selected device. `Put` transfers ownership and returns an error on duplicate,
   retained, freed or incompatible buffers; the caller must not use a buffer
@@ -58,6 +63,14 @@ not guarantee that a particular operation runs on the GPU.
   native streams and device or managed buffers; they do not fall back to the
   CPU. See the [native operations test](../tests/native_ops_cuda_test.go) and
   [reduction and convolution test](../tests/native_ops_extra_cuda_test.go).
+- `SimpleVectorAddNative` and `SimpleMatrixMultiplyNative` use these native
+  kernels on an explicitly selected device, with device-only allocations.
+  They return host slices, synchronize before returning, and return an error
+  instead of falling back to CPU execution. They create a stream and load the
+  kernels on each call, so use `NativeOps` with reusable buffers and a stream
+  for repeated work. The matrix operation is the baseline kernel, not cuBLAS.
+  Existing `SimpleVectorAdd`, `SimpleMatrixMultiply`, `Vector` and `Matrix`
+  operations remain host-based.
 - `libraries.NativeBLAS` provides explicit cuBLAS-backed float32 and float64
   row-major GEMM on a native stream, with alpha/beta scaling, transpose and
   row-stride options. `SGEMMStridedBatched` and `DGEMMStridedBatched` enqueue
@@ -206,8 +219,14 @@ not guarantee that a particular operation runs on the GPU.
   Callers must not concurrently use a matrix from multiple handles, destroy
   its descriptor, or modify or free its buffers while cuDSS uses them;
   asynchronous native resource lifetime protection remains incomplete.
-  Factorization also constructs a
-  dense host copy, including in native mode. `Solve` reports the maximum
+  By default factorization constructs a dense host copy to calculate the
+  determinant, including in native mode. Set `DSSConfig.SkipDeterminant` to
+  avoid that dense copy and calculate diagnostics from a sparse host snapshot
+  for native CSR solves. Simulation and host fallback still use dense storage.
+  When disabled, `GetDeterminant` returns `ErrDSSDeterminantUnavailable` and
+  `DSSSolutionInfo.Determinant` is NaN. Index validation, float32 conversion
+  and diagnostics still require host transfers and storage.
+  `Solve` reports the maximum
   infinity-norm residual, normwise backward error and componentwise backward
   error calculated from the returned (possibly float32-rounded) solution.
   `SolveMultiple` reports these separately for each right-hand side.
@@ -267,7 +286,85 @@ not guarantee that a particular operation runs on the GPU.
   until detached. Do not call a handle from a callback holding its stream.
 - CUTLASS-named native linear algebra paths use cuBLAS, not CUTLASS kernels.
   Other parameter combinations may fall back to Go.
-- The CUDA Math API and portions of Thrust-style operations use Go execution.
+- The CUDA Math API uses Go execution. The CUDA-tagged Thrust-style context
+  uses CUDA runtime copies and zero-fill where applicable, but its sorting,
+  reduction, transform, scan, selection and set algorithms execute in Go.
+  Nonzero fills and generated sequences are prepared on the host. A
+  `PolicyDevice` selection or a native context does not guarantee a Thrust GPU
+  kernel. Zero fills of CUDA-backed allocations synchronize the default CUDA
+  stream before returning; host and pinned allocations are filled on the host.
+- `CreateNativeThrustContextOnDevice` provides a separate native-only float32
+  `TransformAdd`, `Sum`, `CountEqual`, `FindFirst`, `SelectEqual`,
+  `PartitionEqual`, `InclusiveScan`, `ExclusiveScan` and `Sort` subset using GoCUDA GPU kernels,
+  not NVIDIA Thrust.
+  It does not fall back to Go, accepts device or managed buffers on the chosen
+  device, and enqueues work on a native stream. Synchronize before reading
+  results; sum uses nondeterministic floating-point atomic accumulation.
+  Count and find write a uint32 result on the device; find returns the input
+  length when no element matches. Equality treats signed zeros as equal and
+  never matches NaNs.
+  Selection and partition preserve the input order within each group, write a
+  device uint32 matching count, and require distinct input, output, count and
+  two scratch buffers. Their baseline prefix scan performs O(n log n) work.
+  `SetIntersectionUint32` and `SetDifferenceUint32` operate on nonempty sorted
+  uint32 multisets, with duplicate multiplicities and a device result count.
+  Sorting is a caller precondition; these baseline kernels use caller scratch
+  and O(n log(n+m)) work. The inputs may alias each other, but not output,
+  scratch or count.
+  Scan uses distinct caller-provided scratch, performs O(n log n) work, and
+  uses a parallel accumulation order. Sort is an unstable O(n log^2 n)
+  bitonic baseline requiring scratch rounded up to a power of two. It sorts
+  -0 before +0 and places NaNs after numbers, positive-sign NaNs before
+  negative-sign NaNs, with each group ordered by mantissa bits. Input and
+  output may alias, but scratch must be distinct. Synchronize even after a
+  launch error before reusing buffers. Close the context before closing streams.
+- The native-only cuTENSOR handle supports packed row-major and column-major
+  descriptors, including mixed layouts. `CreateNativeStridedCuTensorDescriptor`
+  also supports non-overlapping positive strides in elements, including padding,
+  for cuTENSOR operations; buffers must cover the full addressed storage span.
+  Such descriptors require a native-only handle. The legacy handle retains its
+  column-major-only native dispatch; other layouts use Go fallbacks.
+  The native-only handle supports partial and full reductions for sum, min,
+  max, mean, L1 norm and infinity norm. Full and partial float32/float64 L2
+  reductions use cuBLAS `nrm2` on packed or strided input. Vector lengths, strides, group
+  counts and output counts are limited to 2^31-1. Partial L2 launches one norm
+  per input slice and may require temporary storage and a second reduction per
+  output; strided output is updated element by element. This baseline may be
+  slow for large outputs. The legacy
+  handle uses Go for mean, norms and full reductions. Parallel native reductions
+  can differ from Go in floating-point rounding.
+  Native handles are bound to their creation device and dispatch checks buffer
+  device, size, memory type and alignment. Synchronous native operations serialize
+  per handle and complete on the CUDA default stream before returning; callers
+  must separately order earlier work on nonblocking streams. The native-only
+  `TensorPermuteAsync` and `TensorCopyAsync` submit a permutation or equal-shape
+  copy/layout conversion to a caller-supplied same-device native stream.
+  They retain their stream, buffers and temporary resources until
+  `CuTensorHandle.Synchronize`, a later operation on the handle, or `Destroy`
+  drains the work. Only one async operation can be pending per handle: a later
+  handle operation waits for the previous one. Synchronize even after a launch
+  error, and do not access or modify buffers before completion. Synchronizing
+  the stream alone does not release the handle's retentions; stream `Close`
+  returns `ErrNativeStreamInUse` until the handle drains them. Other cuTENSOR
+  operations do not yet offer this async interface. Async copy rejects reshape
+  and in-place copies. Native operation
+  outputs cannot alias inputs; the legacy handle falls back for such cases,
+  while the native-only handle returns `ErrCuTensorUnsupported`. Buffers and temporary
+  resources remain retained if synchronization or cleanup fails. Retry with
+  `CuTensorHandle.Synchronize` or `Destroy` before releasing them. Concurrent
+  GPU work on separate handles has been tested for selected reductions on one
+  GPU; multi-GPU behavior requires further validation.
+  `CreateNativeCuTensorHandleOnDevice` rejects fallback operations with
+  `ErrCuTensorUnsupported` and accepts only the default contraction algorithm;
+  the legacy handle may fall back and currently uses the native default
+  algorithm regardless of the requested algorithm. Contractions require unique
+  nonnegative mode labels, matching extents for shared modes, and each
+  input-only mode to be shared by both inputs. Contraction plans may only be
+  executed by their owning handle.
+  Tensor copy converts layouts in logical row-major order. The native-only
+  handle supports equal-shape copies between distinct supported device buffers;
+  reshaping and in-place copies return `ErrCuTensorUnsupported`. The legacy
+  handle uses Go for copies. Input and output types must match.
 
 The readiness matrix is library-wide and does not provide per-operation backend
 selection. Apart from explicitly documented native-only APIs, production

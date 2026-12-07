@@ -22,26 +22,37 @@ func createNativeThrustContext() (*ThrustContext, error) {
 }
 
 func executeNativeThrustCopy(src, dst *memory.Memory, n int) error {
-	if src == nil || dst == nil || n <= 0 {
+	if src == nil || dst == nil || n <= 0 || uint64(n) > uint64(math.MaxInt64/4) {
 		return errThrustUnsupported
 	}
-	copyBytes := int64(n * 4)
+	copyBytes := int64(n) * 4
 	if src.Size() < copyBytes || dst.Size() < copyBytes {
 		return errThrustUnsupported
 	}
-	return memory.CopyDeviceToDevice(dst, src)
+	return memory.CopyDeviceToDeviceN(dst, src, copyBytes)
 }
 
 func executeNativeThrustFill(data *memory.Memory, n int, value float32) error {
 	if data == nil || n <= 0 {
 		return errThrustUnsupported
 	}
-	fillBytes := int64(n * 4)
+	fillBytes := int64(n) * 4
 	if data.Size() < fillBytes {
 		return errThrustUnsupported
 	}
-	if value == 0 {
-		return internal.CudaMemsetOnDevice(data.Ptr(), 0, fillBytes, data.GetDeviceID())
+	if math.Float32bits(value) == 0 && data.GetType() != memory.TypeHost && data.GetType() != memory.TypePinned {
+		retention, err := data.Retain()
+		if err != nil {
+			return err
+		}
+		defer retention.Release()
+		deviceID := data.GetDeviceID()
+		return internal.RunOnDevice(deviceID, func() error {
+			if err := internal.CudaMemsetOnDevice(data.Ptr(), 0, fillBytes, deviceID); err != nil {
+				return err
+			}
+			return internal.CudaDefaultStreamSynchronizeOnDevice(deviceID)
+		})
 	}
 	buffer := make([]byte, n*4)
 	bits := math.Float32bits(value)

@@ -80,6 +80,11 @@ type DSSConfig struct {
 	Symmetry       bool
 	Deterministic  bool
 	UseGPU         bool
+	// SkipDeterminant avoids host determinant calculation. Native CSR solves
+	// then use sparse host diagnostics instead of constructing a dense matrix.
+	// GetDeterminant returns ErrDSSDeterminantUnavailable, and solution
+	// diagnostics report a NaN determinant.
+	SkipDeterminant bool
 }
 
 // DSSHandle serializes operations on one cuDSS solver. Do not copy it after use.
@@ -98,6 +103,7 @@ type DSSHandle struct {
 	destroyed         bool
 	matrix            *DSSMatrix
 	dense             []float64
+	sparseDiagnostics *dssSparseDiagnostics
 	det               float64
 	nativeHandle      uintptr
 	nativeConfig      uintptr
@@ -142,6 +148,9 @@ var ErrDSSMatrixInUse = errors.New("cuDSS matrix is in use")
 
 // ErrDSSInertiaUnavailable indicates that inertia is not measured by this wrapper.
 var ErrDSSInertiaUnavailable = errors.New("cuDSS inertia is not available")
+
+// ErrDSSDeterminantUnavailable indicates that determinant calculation was disabled.
+var ErrDSSDeterminantUnavailable = errors.New("cuDSS determinant is not available")
 
 // DSSSolutionInfo reports the maximum residual and backward errors across
 // right-hand sides. Iterations is -1 when not measured. Error, PivotGrowth and
@@ -443,6 +452,7 @@ func (handle *DSSHandle) Analyze(matrix *DSSMatrix) error {
 	handle.analyzed = false
 	handle.factored = false
 	handle.dense = nil
+	handle.sparseDiagnostics = nil
 	handle.rowOffsets = nil
 	handle.columnIndices = nil
 	if handle.native && matrix.native {
@@ -521,13 +531,23 @@ func (handle *DSSHandle) factorLocked(matrix *DSSMatrix) error {
 	if err := handle.validateAnalyzedMatrix(matrix); err != nil {
 		return err
 	}
-	dense, err := dssDenseFromMatrix(matrix)
+	var dense []float64
+	var sparse *dssSparseDiagnostics
+	var err error
+	if handle.native && matrix.native && handle.config.SkipDeterminant {
+		sparse, err = newDSSSparseDiagnostics(matrix, handle.rowOffsets, handle.columnIndices)
+	} else {
+		dense, err = dssDenseFromMatrix(matrix)
+	}
 	if err != nil {
 		return err
 	}
-	det, err := dssDeterminant(dense, matrix.n)
-	if err != nil {
-		return err
+	det := math.NaN()
+	if !handle.config.SkipDeterminant {
+		det, err = dssDeterminant(dense, matrix.n)
+		if err != nil {
+			return err
+		}
 	}
 	if handle.native && matrix.native {
 		handle.factored = false
@@ -547,6 +567,7 @@ func (handle *DSSHandle) factorLocked(matrix *DSSMatrix) error {
 	}
 	previous := handle.matrix
 	handle.dense = dense
+	handle.sparseDiagnostics = sparse
 	handle.matrix = matrix
 	retained = false
 	if previous != nil {
@@ -634,7 +655,7 @@ func (handle *DSSHandle) solveLocked(b, x *memory.Memory, nrhs int) (*DSSSolutio
 			xValues[rhs*handle.n+index] = float32(solution[index])
 			solution[index] = float64(xValues[rhs*handle.n+index])
 		}
-		current, err := dssSolutionDiagnostics(handle.dense, handle.n, solution, rhsValues, handle.det)
+		current, err := handle.solutionDiagnostics(solution, rhsValues)
 		if err != nil {
 			return nil, err
 		}
@@ -698,7 +719,7 @@ func (handle *DSSHandle) SolveMultiple(B, X *memory.Memory, nrhs int) ([]*DSSSol
 	infos := make([]*DSSSolutionInfo, nrhs)
 	for i := range nrhs {
 		start := i * handle.n
-		infos[i], err = dssSolutionDiagnostics(handle.dense, handle.n, solutions[start:start+handle.n], rhs[start:start+handle.n], handle.det)
+		infos[i], err = handle.solutionDiagnostics(solutions[start:start+handle.n], rhs[start:start+handle.n])
 		if err != nil {
 			return nil, err
 		}
@@ -706,7 +727,7 @@ func (handle *DSSHandle) SolveMultiple(B, X *memory.Memory, nrhs int) ([]*DSSSol
 	return infos, nil
 }
 
-// GetDeterminant computes the determinant of the factored matrix
+// GetDeterminant returns the determinant of the factored matrix.
 func (handle *DSSHandle) GetDeterminant() (float64, error) {
 	if handle == nil {
 		return 0, fmt.Errorf("nil cuDSS handle")
@@ -715,6 +736,9 @@ func (handle *DSSHandle) GetDeterminant() (float64, error) {
 	defer handle.mu.Unlock()
 	if !handle.factored {
 		return 0, fmt.Errorf("matrix must be factored to compute determinant")
+	}
+	if handle.config.SkipDeterminant {
+		return 0, ErrDSSDeterminantUnavailable
 	}
 
 	return handle.det, nil
@@ -840,6 +864,7 @@ func (handle *DSSHandle) Destroy() error {
 	}
 	handle.matrix = nil
 	handle.dense = nil
+	handle.sparseDiagnostics = nil
 	handle.destroyed = true
 	return nil
 }
@@ -1055,14 +1080,11 @@ func dssSolutionDiagnostics(dense []float64, n int, x, b []float64, determinant 
 	if n <= 0 || len(x) != n || len(b) != n || len(dense)/n != n || len(dense)%n != 0 {
 		return nil, fmt.Errorf("invalid cuDSS diagnostic dimensions")
 	}
-	normA, normX, normB, maxResidual, componentwise := 0.0, 0.0, 0.0, 0.0, 0.0
-	for i := range n {
-		if !dssFinite(x[i]) || !dssFinite(b[i]) {
-			return nil, fmt.Errorf("cuDSS solution or right-hand side contains non-finite values")
-		}
-		normX = math.Max(normX, math.Abs(x[i]))
-		normB = math.Max(normB, math.Abs(b[i]))
+	normX, normB, err := dssDiagnosticVectorNorms(x, b)
+	if err != nil {
+		return nil, err
 	}
+	normA, maxResidual, componentwise := 0.0, 0.0, 0.0
 	for row := range n {
 		sum, rowNorm, denominator := 0.0, 0.0, math.Abs(b[row])
 		for col := range n {
@@ -1085,6 +1107,22 @@ func dssSolutionDiagnostics(dense []float64, n int, x, b []float64, determinant 
 			componentwise = math.Max(componentwise, residual/denominator)
 		}
 	}
+	return dssDiagnosticResult(normA, normX, normB, maxResidual, componentwise, determinant)
+}
+
+func dssDiagnosticVectorNorms(x, b []float64) (float64, float64, error) {
+	normX, normB := 0.0, 0.0
+	for i := range x {
+		if !dssFinite(x[i]) || !dssFinite(b[i]) {
+			return 0, 0, fmt.Errorf("cuDSS solution or right-hand side contains non-finite values")
+		}
+		normX = math.Max(normX, math.Abs(x[i]))
+		normB = math.Max(normB, math.Abs(b[i]))
+	}
+	return normX, normB, nil
+}
+
+func dssDiagnosticResult(normA, normX, normB, maxResidual, componentwise, determinant float64) (*DSSSolutionInfo, error) {
 	normDenominator := normA*normX + normB
 	if !dssFinite(normDenominator) {
 		return nil, fmt.Errorf("cuDSS diagnostic computation overflowed")

@@ -121,6 +121,13 @@ type Vector struct {
 // NewVector creates a vector (Simple API - Layer 1)
 func NewVector(data []float32) (*Vector, error) {
 	size := len(data)
+	if size == 0 {
+		return nil, &EnhancedError{
+			Operation:  "Vector Creation",
+			Cause:      "vector length must be greater than zero",
+			Suggestion: "Provide at least one float32 value",
+		}
+	}
 	mem, err := Alloc(int64(size * 4)).OnDevice().Allocate() // 4 bytes per float32
 	if err != nil {
 		return nil, &EnhancedError{
@@ -170,6 +177,9 @@ func NewVector(data []float32) (*Vector, error) {
 
 // Add performs vector addition (Simple API)
 func (v *Vector) Add(other *Vector) (*Vector, error) {
+	if v == nil || v.mem == nil || other == nil || other.mem == nil {
+		return nil, fmt.Errorf("nil vector")
+	}
 	if v.size != other.size {
 		return nil, &EnhancedError{
 			Operation:  "Vector Addition",
@@ -193,32 +203,37 @@ func (v *Vector) Add(other *Vector) (*Vector, error) {
 		result.Free()
 		return nil, err
 	}
+	output, err := result.ToSlice()
+	if err != nil {
+		result.Free()
+		return nil, err
+	}
+	result.data = output
 
 	return result, nil
 }
 
 // Multiply performs scalar multiplication (Simple API)
 func (v *Vector) Multiply(scalar float32) (*Vector, error) {
-	result, err := NewVector(make([]float32, v.size))
+	if v == nil || v.mem == nil {
+		return nil, fmt.Errorf("nil vector")
+	}
+	input, err := v.ToSlice()
 	if err != nil {
 		return nil, err
 	}
-
-	// For simulation, just multiply the data
-	for i := 0; i < v.size; i++ {
-		result.data[i] = v.data[i] * scalar
+	output := make([]float32, v.size)
+	for i := range output {
+		output[i] = input[i] * scalar
 	}
-
-	return result, nil
+	return NewVector(output)
 }
 
 // ToSlice returns the vector as a Go slice (Simple API)
 func (v *Vector) ToSlice() ([]float32, error) {
-	if v.data != nil {
-		return v.data, nil // Return simulation data
+	if v == nil || v.mem == nil {
+		return nil, fmt.Errorf("nil vector")
 	}
-
-	// For real GPU, copy back from device
 	hostData := make([]byte, v.size*4)
 	err := CopyDeviceToHost(hostData, v.mem)
 	if err != nil {
@@ -233,7 +248,7 @@ func (v *Vector) ToSlice() ([]float32, error) {
 			(uint32(hostData[i*4+3]) << 24)
 		result[i] = BitsToFloat(bits)
 	}
-
+	v.data = result
 	return result, nil
 }
 
@@ -318,6 +333,13 @@ type Matrix struct {
 
 // NewMatrix creates a matrix (Simple API)
 func NewMatrix(rows, cols int, data []float32) (*Matrix, error) {
+	if rows <= 0 || cols <= 0 {
+		return nil, &EnhancedError{
+			Operation:  "Matrix Creation",
+			Cause:      "matrix dimensions must be greater than zero",
+			Suggestion: "Provide positive row and column counts",
+		}
+	}
 	if len(data) != rows*cols {
 		return nil, &EnhancedError{
 			Operation:  "Matrix Creation",
@@ -374,6 +396,9 @@ func NewMatrix(rows, cols int, data []float32) (*Matrix, error) {
 
 // Multiply performs matrix multiplication (Simple API)
 func (m *Matrix) Multiply(other *Matrix) (*Matrix, error) {
+	if m == nil || m.mem == nil || other == nil || other.mem == nil {
+		return nil, fmt.Errorf("nil matrix")
+	}
 	if m.cols != other.rows {
 		return nil, &EnhancedError{
 			Operation:  "Matrix Multiplication",
@@ -397,8 +422,39 @@ func (m *Matrix) Multiply(other *Matrix) (*Matrix, error) {
 		result.Free()
 		return nil, err
 	}
+	_, err = result.ToSlice()
+	if err != nil {
+		result.Free()
+		return nil, err
+	}
 
 	return result, nil
+}
+
+// ToSlice returns the matrix contents as row-major Go slices.
+func (m *Matrix) ToSlice() ([][]float32, error) {
+	if m == nil || m.mem == nil {
+		return nil, fmt.Errorf("nil matrix")
+	}
+	hostData := make([]byte, m.rows*m.cols*4)
+	if err := CopyDeviceToHost(hostData, m.mem); err != nil {
+		return nil, err
+	}
+	flat := make([]float32, m.rows*m.cols)
+	for i := range flat {
+		offset := i * 4
+		bits := uint32(hostData[offset]) |
+			uint32(hostData[offset+1])<<8 |
+			uint32(hostData[offset+2])<<16 |
+			uint32(hostData[offset+3])<<24
+		flat[i] = BitsToFloat(bits)
+	}
+	m.data = flat
+	output := make([][]float32, m.rows)
+	for i := range m.rows {
+		output[i] = append([]float32(nil), flat[i*m.cols:(i+1)*m.cols]...)
+	}
+	return output, nil
 }
 
 // Free releases the matrix memory
@@ -483,30 +539,53 @@ func SimpleVectorAdd(a, b []float32) ([]float32, error) {
 	return output, nil
 }
 
+func flattenMatrixInputs(a, b [][]float32) (flatA, flatB []float32, rows, cols, common int, err error) {
+	if len(a) == 0 || len(b) == 0 {
+		return nil, nil, 0, 0, 0, fmt.Errorf("invalid matrix dimensions for multiplication")
+	}
+	common = len(a[0])
+	if common == 0 {
+		return nil, nil, 0, 0, 0, fmt.Errorf("invalid matrix dimensions for multiplication")
+	}
+	for i := range a {
+		if len(a[i]) != common {
+			return nil, nil, 0, 0, 0, fmt.Errorf("left matrix must be rectangular")
+		}
+	}
+	if len(b) != common {
+		return nil, nil, 0, 0, 0, fmt.Errorf("invalid matrix dimensions for multiplication")
+	}
+	cols = len(b[0])
+	if cols == 0 {
+		return nil, nil, 0, 0, 0, fmt.Errorf("invalid matrix dimensions for multiplication")
+	}
+	for i := range b {
+		if len(b[i]) != cols {
+			return nil, nil, 0, 0, 0, fmt.Errorf("right matrix must be rectangular")
+		}
+	}
+
+	rows = len(a)
+	maxElements := int(^uint(0)>>1) / 4
+	if rows > maxElements/common || common > maxElements/cols || rows > maxElements/cols {
+		return nil, nil, 0, 0, 0, fmt.Errorf("matrix dimensions are too large")
+	}
+	flatA = make([]float32, rows*common)
+	flatB = make([]float32, common*cols)
+	for i := range a {
+		copy(flatA[i*common:], a[i])
+	}
+	for i := range b {
+		copy(flatB[i*cols:], b[i])
+	}
+	return flatA, flatB, rows, cols, common, nil
+}
+
 // SimpleMatrixMultiply provides an easy-to-use matrix multiplication function
 func SimpleMatrixMultiply(a, b [][]float32) ([][]float32, error) {
-	if len(a) == 0 || len(b) == 0 || len(a[0]) != len(b) {
-		return nil, fmt.Errorf("invalid matrix dimensions for multiplication")
-	}
-
-	rows := len(a)
-	cols := len(b[0])
-	common := len(a[0])
-
-	// Flatten matrices
-	flatA := make([]float32, rows*common)
-	flatB := make([]float32, common*cols)
-
-	for i := range rows {
-		for j := range common {
-			flatA[i*common+j] = a[i][j]
-		}
-	}
-
-	for i := range common {
-		for j := range cols {
-			flatB[i*cols+j] = b[i][j]
-		}
+	flatA, flatB, rows, cols, common, err := flattenMatrixInputs(a, b)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create matrices using Simple API

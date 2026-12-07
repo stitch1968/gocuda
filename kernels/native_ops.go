@@ -129,6 +129,286 @@ MATMUL_DONE:
 	ret;
 }
 
+.visible .entry gocuda_set_u32(.param .u64 output, .param .u32 value) {
+	.reg .b64 %rd;
+	.reg .b32 %r;
+	ld.param.u64 %rd, [output];
+	ld.param.u32 %r, [value];
+	st.global.u32 [%rd], %r;
+	ret;
+}
+
+.visible .entry gocuda_match_float32(
+	.param .u64 input, .param .u64 output, .param .u32 n,
+	.param .f32 value, .param .u32 find_first
+) {
+	.reg .pred %p<4>;
+	.reg .b32 %r<7>;
+	.reg .b64 %rd<5>;
+	.reg .f32 %f<3>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [output];
+	ld.param.u32 %r1, [n];
+	ld.param.f32 %f1, [value];
+	ld.param.u32 %r5, [find_first];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra MATCH_DONE;
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.f32 %f2, [%rd4];
+	setp.eq.f32 %p2, %f1, %f2;
+	@!%p2 bra MATCH_DONE;
+	setp.ne.u32 %p3, %r5, 0;
+	@%p3 bra MATCH_FIRST;
+	atom.global.add.u32 %r6, [%rd2], 1;
+	bra MATCH_DONE;
+MATCH_FIRST:
+	atom.global.min.u32 %r6, [%rd2], %r2;
+MATCH_DONE:
+	ret;
+}
+
+.visible .entry gocuda_mark_equal(
+	.param .u64 input, .param .u64 flags, .param .u32 n, .param .f32 value
+) {
+	.reg .pred %p<3>;
+	.reg .b32 %r<7>;
+	.reg .b64 %rd<6>;
+	.reg .f32 %f<3>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [flags];
+	ld.param.u32 %r1, [n];
+	ld.param.f32 %f1, [value];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra MARK_DONE;
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	add.u64 %rd5, %rd2, %rd3;
+	ld.global.f32 %f2, [%rd4];
+	setp.eq.f32 %p2, %f1, %f2;
+	selp.u32 %r5, 1, 0, %p2;
+	st.global.u32 [%rd5], %r5;
+MARK_DONE:
+	ret;
+}
+
+.visible .entry gocuda_scan_u32(
+	.param .u64 input, .param .u64 output, .param .u32 n, .param .u32 offset
+) {
+	.reg .pred %p<3>;
+	.reg .b32 %r<9>;
+	.reg .b64 %rd<7>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [output];
+	ld.param.u32 %r1, [n];
+	ld.param.u32 %r5, [offset];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra USCAN_DONE;
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.u32 %r6, [%rd4];
+	setp.lt.u32 %p2, %r2, %r5;
+	@%p2 bra USCAN_STORE;
+	sub.u32 %r7, %r2, %r5;
+	mul.wide.u32 %rd5, %r7, 4;
+	add.u64 %rd6, %rd1, %rd5;
+	ld.global.u32 %r8, [%rd6];
+	add.u32 %r6, %r6, %r8;
+USCAN_STORE:
+	add.u64 %rd4, %rd2, %rd3;
+	st.global.u32 [%rd4], %r6;
+USCAN_DONE:
+	ret;
+}
+
+.visible .entry gocuda_scatter_equal(
+	.param .u64 input, .param .u64 prefix, .param .u64 output,
+	.param .u64 count, .param .u32 n, .param .f32 value, .param .u32 partition
+) {
+	.reg .pred %p<5>;
+	.reg .b32 %r<12>;
+	.reg .b64 %rd<11>;
+	.reg .f32 %f<3>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [prefix];
+	ld.param.u64 %rd3, [output];
+	ld.param.u64 %rd4, [count];
+	ld.param.u32 %r1, [n];
+	ld.param.f32 %f1, [value];
+	ld.param.u32 %r5, [partition];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra SCATTER_DONE;
+	mul.wide.u32 %rd5, %r2, 4;
+	add.u64 %rd6, %rd1, %rd5;
+	add.u64 %rd7, %rd2, %rd5;
+	ld.global.u32 %r6, [%rd6];
+	ld.global.u32 %r7, [%rd7];
+	sub.u32 %r8, %r1, 1;
+	mul.wide.u32 %rd8, %r8, 4;
+	add.u64 %rd9, %rd2, %rd8;
+	ld.global.u32 %r9, [%rd9];
+	setp.eq.u32 %p2, %r2, %r8;
+	@%p2 st.global.u32 [%rd4], %r9;
+	mov.b32 %f2, %r6;
+	setp.eq.f32 %p3, %f1, %f2;
+	@%p3 bra SCATTER_MATCH;
+	setp.eq.u32 %p4, %r5, 0;
+	@%p4 bra SCATTER_DONE;
+	sub.u32 %r10, %r2, %r7;
+	add.u32 %r10, %r10, %r9;
+	bra SCATTER_STORE;
+SCATTER_MATCH:
+	sub.u32 %r10, %r7, 1;
+SCATTER_STORE:
+	mul.wide.u32 %rd10, %r10, 4;
+	add.u64 %rd10, %rd3, %rd10;
+	st.global.u32 [%rd10], %r6;
+SCATTER_DONE:
+	ret;
+}
+
+.visible .entry gocuda_set_mark_u32(
+	.param .u64 input_a, .param .u64 input_b, .param .u64 flags,
+	.param .u32 n, .param .u32 m, .param .u32 difference
+) {
+	.reg .pred %p<4>;
+	.reg .b32 %r<19>;
+	.reg .b64 %rd<9>;
+	ld.param.u64 %rd1, [input_a];
+	ld.param.u64 %rd2, [input_b];
+	ld.param.u64 %rd3, [flags];
+	ld.param.u32 %r1, [n];
+	ld.param.u32 %r5, [m];
+	ld.param.u32 %r6, [difference];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra SET_MARK_DONE;
+	mul.wide.u32 %rd4, %r2, 4;
+	add.u64 %rd5, %rd1, %rd4;
+	ld.global.u32 %r7, [%rd5];
+	mov.u32 %r8, 0;
+	mov.u32 %r9, %r2;
+SET_LOWER_A:
+	setp.ge.u32 %p1, %r8, %r9;
+	@%p1 bra SET_LOWER_A_DONE;
+	sub.u32 %r10, %r9, %r8;
+	shr.u32 %r10, %r10, 1;
+	add.u32 %r10, %r10, %r8;
+	mul.wide.u32 %rd6, %r10, 4;
+	add.u64 %rd7, %rd1, %rd6;
+	ld.global.u32 %r11, [%rd7];
+	setp.lt.u32 %p2, %r11, %r7;
+	add.u32 %r12, %r10, 1;
+	selp.u32 %r8, %r12, %r8, %p2;
+	selp.u32 %r9, %r9, %r10, %p2;
+	bra SET_LOWER_A;
+SET_LOWER_A_DONE:
+	sub.u32 %r13, %r2, %r8;
+	mov.u32 %r8, 0;
+	mov.u32 %r9, %r5;
+SET_LOWER_B:
+	setp.ge.u32 %p1, %r8, %r9;
+	@%p1 bra SET_LOWER_B_DONE;
+	sub.u32 %r10, %r9, %r8;
+	shr.u32 %r10, %r10, 1;
+	add.u32 %r10, %r10, %r8;
+	mul.wide.u32 %rd6, %r10, 4;
+	add.u64 %rd7, %rd2, %rd6;
+	ld.global.u32 %r11, [%rd7];
+	setp.lt.u32 %p2, %r11, %r7;
+	add.u32 %r12, %r10, 1;
+	selp.u32 %r8, %r12, %r8, %p2;
+	selp.u32 %r9, %r9, %r10, %p2;
+	bra SET_LOWER_B;
+SET_LOWER_B_DONE:
+	mov.u32 %r14, %r8;
+	mov.u32 %r9, %r5;
+SET_UPPER_B:
+	setp.ge.u32 %p1, %r8, %r9;
+	@%p1 bra SET_UPPER_B_DONE;
+	sub.u32 %r10, %r9, %r8;
+	shr.u32 %r10, %r10, 1;
+	add.u32 %r10, %r10, %r8;
+	mul.wide.u32 %rd6, %r10, 4;
+	add.u64 %rd7, %rd2, %rd6;
+	ld.global.u32 %r11, [%rd7];
+	setp.le.u32 %p2, %r11, %r7;
+	add.u32 %r12, %r10, 1;
+	selp.u32 %r8, %r12, %r8, %p2;
+	selp.u32 %r9, %r9, %r10, %p2;
+	bra SET_UPPER_B;
+SET_UPPER_B_DONE:
+	sub.u32 %r15, %r8, %r14;
+	setp.lt.u32 %p2, %r13, %r15;
+	selp.u32 %r16, 1, 0, %p2;
+	xor.b32 %r16, %r16, %r6;
+	add.u64 %rd8, %rd3, %rd4;
+	st.global.u32 [%rd8], %r16;
+SET_MARK_DONE:
+	ret;
+}
+
+.visible .entry gocuda_scatter_marked_u32(
+	.param .u64 input, .param .u64 prefix, .param .u64 output,
+	.param .u64 count, .param .u32 n
+) {
+	.reg .pred %p<4>;
+	.reg .b32 %r<10>;
+	.reg .b64 %rd<10>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [prefix];
+	ld.param.u64 %rd3, [output];
+	ld.param.u64 %rd4, [count];
+	ld.param.u32 %r1, [n];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra SET_SCATTER_DONE;
+	mul.wide.u32 %rd5, %r2, 4;
+	add.u64 %rd6, %rd2, %rd5;
+	ld.global.u32 %r5, [%rd6];
+	sub.u32 %r6, %r1, 1;
+	setp.eq.u32 %p2, %r2, %r6;
+	@%p2 st.global.u32 [%rd4], %r5;
+	mov.u32 %r7, 0;
+	setp.eq.u32 %p2, %r2, 0;
+	@%p2 bra SET_SCATTER_COMPARE;
+	sub.u64 %rd7, %rd6, 4;
+	ld.global.u32 %r7, [%rd7];
+SET_SCATTER_COMPARE:
+	setp.eq.u32 %p3, %r5, %r7;
+	@%p3 bra SET_SCATTER_DONE;
+	add.u64 %rd8, %rd1, %rd5;
+	ld.global.u32 %r8, [%rd8];
+	sub.u32 %r9, %r5, 1;
+	mul.wide.u32 %rd9, %r9, 4;
+	add.u64 %rd9, %rd3, %rd9;
+	st.global.u32 [%rd9], %r8;
+SET_SCATTER_DONE:
+	ret;
+}
+
 .visible .entry gocuda_sum(
 	.param .u64 input, .param .u64 output, .param .u32 n
 ) {
@@ -150,6 +430,177 @@ MATMUL_DONE:
 	ld.global.f32 %f1, [%rd4];
 	atom.global.add.f32 %f2, [%rd2], %f1;
 SUM_DONE:
+	ret;
+}
+
+// The largest negative NaN is also the padding value, so padding cannot
+// displace a distinct input value from the sorted output.
+.visible .entry gocuda_sort_init(
+	.param .u64 input, .param .u64 scratch, .param .u32 n, .param .u32 padded
+) {
+	.reg .pred %p<3>;
+	.reg .b32 %r<7>;
+	.reg .b64 %rd<6>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [scratch];
+	ld.param.u32 %r1, [n];
+	ld.param.u32 %r5, [padded];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r5;
+	@%p1 bra SORT_INIT_DONE;
+	mov.u32 %r6, 0xffffffff;
+	setp.ge.u32 %p2, %r2, %r1;
+	@%p2 bra SORT_INIT_STORE;
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.u32 %r6, [%rd4];
+SORT_INIT_STORE:
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd5, %rd2, %rd3;
+	st.global.u32 [%rd5], %r6;
+SORT_INIT_DONE:
+	ret;
+}
+
+.visible .entry gocuda_sort_step(
+	.param .u64 scratch, .param .u32 padded, .param .u32 width, .param .u32 stride
+) {
+	.reg .pred %p<8>;
+	.reg .b32 %r<17>;
+	.reg .b64 %rd<7>;
+	ld.param.u64 %rd1, [scratch];
+	ld.param.u32 %r1, [padded];
+	ld.param.u32 %r5, [width];
+	ld.param.u32 %r6, [stride];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra SORT_STEP_DONE;
+	xor.b32 %r7, %r2, %r6;
+	setp.le.u32 %p1, %r7, %r2;
+	@%p1 bra SORT_STEP_DONE;
+	mul.wide.u32 %rd2, %r2, 4;
+	mul.wide.u32 %rd3, %r7, 4;
+	add.u64 %rd4, %rd1, %rd2;
+	add.u64 %rd5, %rd1, %rd3;
+	ld.global.u32 %r8, [%rd4];
+	ld.global.u32 %r9, [%rd5];
+	and.b32 %r12, %r8, 0x7fffffff;
+	setp.gt.u32 %p2, %r12, 0x7f800000;
+	@%p2 bra SORT_A_NAN;
+	setp.lt.s32 %p3, %r8, 0;
+	not.b32 %r10, %r8;
+	xor.b32 %r13, %r8, 0x80000000;
+	selp.u32 %r10, %r10, %r13, %p3;
+	sub.u32 %r10, %r10, 0x007fffff;
+	bra SORT_B_KEY;
+SORT_A_NAN:
+	and.b32 %r10, %r8, 0x007fffff;
+	setp.lt.s32 %p3, %r8, 0;
+	selp.u32 %r13, 0x007fffff, 0, %p3;
+	add.u32 %r10, %r10, %r13;
+	add.u32 %r10, %r10, 0xff000001;
+SORT_B_KEY:
+	and.b32 %r12, %r9, 0x7fffffff;
+	setp.gt.u32 %p2, %r12, 0x7f800000;
+	@%p2 bra SORT_B_NAN;
+	setp.lt.s32 %p3, %r9, 0;
+	not.b32 %r11, %r9;
+	xor.b32 %r13, %r9, 0x80000000;
+	selp.u32 %r11, %r11, %r13, %p3;
+	sub.u32 %r11, %r11, 0x007fffff;
+	bra SORT_COMPARE;
+SORT_B_NAN:
+	and.b32 %r11, %r9, 0x007fffff;
+	setp.lt.s32 %p3, %r9, 0;
+	selp.u32 %r13, 0x007fffff, 0, %p3;
+	add.u32 %r11, %r11, %r13;
+	add.u32 %r11, %r11, 0xff000001;
+SORT_COMPARE:
+	and.b32 %r14, %r2, %r5;
+	setp.eq.u32 %p4, %r14, 0;
+	setp.gt.u32 %p5, %r10, %r11;
+	setp.lt.u32 %p6, %r10, %r11;
+	selp.u32 %r15, 1, 0, %p5;
+	selp.u32 %r16, 1, 0, %p6;
+	selp.u32 %r15, %r15, %r16, %p4;
+	setp.eq.u32 %p7, %r15, 0;
+	@%p7 bra SORT_STEP_DONE;
+	st.global.u32 [%rd4], %r9;
+	st.global.u32 [%rd5], %r8;
+SORT_STEP_DONE:
+	ret;
+}
+
+.visible .entry gocuda_scan_step(
+	.param .u64 input, .param .u64 output, .param .u32 n, .param .u32 offset
+) {
+	.reg .pred %p<3>;
+	.reg .b32 %r<7>;
+	.reg .b64 %rd<7>;
+	.reg .f32 %f<4>;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [output];
+	ld.param.u32 %r1, [n];
+	ld.param.u32 %r5, [offset];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra SCAN_DONE;
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.f32 %f1, [%rd4];
+	setp.eq.u32 %p2, %r5, 0;
+	@%p2 bra SCAN_STORE;
+	setp.lt.u32 %p2, %r2, %r5;
+	@%p2 bra SCAN_STORE;
+	sub.u32 %r6, %r2, %r5;
+	mul.wide.u32 %rd5, %r6, 4;
+	add.u64 %rd6, %rd1, %rd5;
+	ld.global.f32 %f2, [%rd6];
+	add.f32 %f1, %f1, %f2;
+SCAN_STORE:
+	add.u64 %rd4, %rd2, %rd3;
+	st.global.f32 [%rd4], %f1;
+SCAN_DONE:
+	ret;
+}
+
+.visible .entry gocuda_scan_shift(
+	.param .u64 input, .param .u64 output, .param .u32 n
+) {
+	.reg .pred %p<3>;
+	.reg .b32 %r<6>;
+	.reg .b64 %rd<6>;
+	.reg .f32 %f;
+	ld.param.u64 %rd1, [input];
+	ld.param.u64 %rd2, [output];
+	ld.param.u32 %r1, [n];
+	mov.u32 %r2, %tid.x;
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %ntid.x;
+	mad.lo.u32 %r2, %r3, %r4, %r2;
+	setp.ge.u32 %p1, %r2, %r1;
+	@%p1 bra SHIFT_DONE;
+	mov.f32 %f, 0f00000000;
+	setp.eq.u32 %p2, %r2, 0;
+	@%p2 bra SHIFT_STORE;
+	sub.u32 %r5, %r2, 1;
+	mul.wide.u32 %rd3, %r5, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.f32 %f, [%rd4];
+SHIFT_STORE:
+	mul.wide.u32 %rd3, %r2, 4;
+	add.u64 %rd5, %rd2, %rd3;
+	st.global.f32 [%rd5], %f;
+SHIFT_DONE:
 	ret;
 }
 
@@ -227,7 +678,18 @@ type NativeOps struct {
 	saxpy          *NativeFunction
 	matrixMultiply *NativeFunction
 	zero           *NativeFunction
+	setUint32      *NativeFunction
+	matchFloat32   *NativeFunction
+	markEqual      *NativeFunction
+	scanUint32     *NativeFunction
+	scatterEqual   *NativeFunction
+	setMarkUint32  *NativeFunction
+	scatterMarked  *NativeFunction
 	sum            *NativeFunction
+	scanStep       *NativeFunction
+	scanShift      *NativeFunction
+	sortInit       *NativeFunction
+	sortStep       *NativeFunction
 	convolution    *NativeFunction
 }
 
@@ -246,7 +708,18 @@ func NewNativeOps(deviceID int) (*NativeOps, error) {
 		{"gocuda_saxpy", &ops.saxpy},
 		{"gocuda_matmul", &ops.matrixMultiply},
 		{"gocuda_zero", &ops.zero},
+		{"gocuda_set_u32", &ops.setUint32},
+		{"gocuda_match_float32", &ops.matchFloat32},
+		{"gocuda_mark_equal", &ops.markEqual},
+		{"gocuda_scan_u32", &ops.scanUint32},
+		{"gocuda_scatter_equal", &ops.scatterEqual},
+		{"gocuda_set_mark_u32", &ops.setMarkUint32},
+		{"gocuda_scatter_marked_u32", &ops.scatterMarked},
 		{"gocuda_sum", &ops.sum},
+		{"gocuda_scan_step", &ops.scanStep},
+		{"gocuda_scan_shift", &ops.scanShift},
+		{"gocuda_sort_init", &ops.sortInit},
+		{"gocuda_sort_step", &ops.sortStep},
 		{"gocuda_conv2d", &ops.convolution},
 	} {
 		*entry.dest, err = module.Function(entry.name)
@@ -355,6 +828,258 @@ func (ops *NativeOps) Sum(stream *streams.NativeStream, input, output *memory.Me
 	grid := Dim3{X: int((uint64(n) + 255) / 256), Y: 1, Z: 1}
 	block := Dim3{X: 256, Y: 1, Z: 1}
 	return ops.sum.Launch(stream, grid, block, 0, BufferArg(input, 0), BufferArg(output, 0), Uint32Arg(uint32(n)))
+}
+
+// CountEqualFloat32 counts values equal to target into a device uint32.
+func (ops *NativeOps) CountEqualFloat32(stream *streams.NativeStream, input, output *memory.Memory, n int, target float32) error {
+	return ops.matchFloat32Value(stream, input, output, n, target, false)
+}
+
+// FindFirstFloat32 writes the first matching index, or n if absent, as uint32.
+func (ops *NativeOps) FindFirstFloat32(stream *streams.NativeStream, input, output *memory.Memory, n int, target float32) error {
+	return ops.matchFloat32Value(stream, input, output, n, target, true)
+}
+
+func (ops *NativeOps) matchFloat32Value(stream *streams.NativeStream, input, output *memory.Memory, n int, target float32, findFirst bool) error {
+	if n <= 0 {
+		return fmt.Errorf("vector length must be positive")
+	}
+	if err := ops.validate(stream, uint64(n), input); err != nil {
+		return err
+	}
+	if err := ops.validate(stream, 1, output); err != nil {
+		return err
+	}
+	if input.Ptr() == output.Ptr() {
+		return fmt.Errorf("match output cannot alias input")
+	}
+	initial, mode := uint32(0), uint32(0)
+	if findFirst {
+		initial, mode = uint32(n), 1
+	}
+	one := Dim3{X: 1, Y: 1, Z: 1}
+	if err := ops.setUint32.Launch(stream, one, one, 0, BufferArg(output, 0), Uint32Arg(initial)); err != nil {
+		return err
+	}
+	grid := Dim3{X: int((uint64(n) + 255) / 256), Y: 1, Z: 1}
+	block := Dim3{X: 256, Y: 1, Z: 1}
+	return ops.matchFloat32.Launch(stream, grid, block, 0,
+		BufferArg(input, 0), BufferArg(output, 0), Uint32Arg(uint32(n)), Float32Arg(target), Uint32Arg(mode))
+}
+
+// SelectEqualFloat32 stably compacts matching values and writes their count.
+func (ops *NativeOps) SelectEqualFloat32(stream *streams.NativeStream, input, output, scratchA, scratchB, count *memory.Memory, n int, target float32) error {
+	return ops.compactEqualFloat32(stream, input, output, scratchA, scratchB, count, n, target, false)
+}
+
+// PartitionEqualFloat32 stably groups matching values before other values.
+func (ops *NativeOps) PartitionEqualFloat32(stream *streams.NativeStream, input, output, scratchA, scratchB, count *memory.Memory, n int, target float32) error {
+	return ops.compactEqualFloat32(stream, input, output, scratchA, scratchB, count, n, target, true)
+}
+
+func (ops *NativeOps) compactEqualFloat32(stream *streams.NativeStream, input, output, scratchA, scratchB, count *memory.Memory, n int, target float32, partition bool) error {
+	if n <= 0 {
+		return fmt.Errorf("vector length must be positive")
+	}
+	buffers := []*memory.Memory{input, output, scratchA, scratchB}
+	if err := ops.validate(stream, uint64(n), buffers...); err != nil {
+		return err
+	}
+	if err := ops.validate(stream, 1, count); err != nil {
+		return err
+	}
+	buffers = append(buffers, count)
+	for i := range buffers {
+		for j := 0; j < i; j++ {
+			if buffers[i].Ptr() == buffers[j].Ptr() {
+				return fmt.Errorf("selection buffers must be distinct")
+			}
+		}
+	}
+	grid := Dim3{X: int((uint64(n) + 255) / 256), Y: 1, Z: 1}
+	block := Dim3{X: 256, Y: 1, Z: 1}
+	if err := ops.markEqual.Launch(stream, grid, block, 0,
+		BufferArg(input, 0), BufferArg(scratchA, 0), Uint32Arg(uint32(n)), Float32Arg(target)); err != nil {
+		return err
+	}
+	src, err := ops.scanFlags(stream, scratchA, scratchB, n, grid, block)
+	if err != nil {
+		return err
+	}
+	mode := uint32(0)
+	if partition {
+		mode = 1
+	}
+	return ops.scatterEqual.Launch(stream, grid, block, 0,
+		BufferArg(input, 0), BufferArg(src, 0), BufferArg(output, 0), BufferArg(count, 0),
+		Uint32Arg(uint32(n)), Float32Arg(target), Uint32Arg(mode))
+}
+
+func (ops *NativeOps) scanFlags(stream *streams.NativeStream, scratchA, scratchB *memory.Memory, n int, grid, block Dim3) (*memory.Memory, error) {
+	src, dst := scratchA, scratchB
+	for offset := uint64(1); offset < uint64(n); offset *= 2 {
+		if err := ops.scanUint32.Launch(stream, grid, block, 0,
+			BufferArg(src, 0), BufferArg(dst, 0), Uint32Arg(uint32(n)), Uint32Arg(uint32(offset))); err != nil {
+			return nil, err
+		}
+		src, dst = dst, src
+	}
+	return src, nil
+}
+
+// SetIntersectionUint32 enqueues a sorted multiset intersection.
+func (ops *NativeOps) SetIntersectionUint32(stream *streams.NativeStream, a, b, output, scratchA, scratchB, count *memory.Memory, n, m int) error {
+	return ops.setOperationUint32(stream, a, b, output, scratchA, scratchB, count, n, m, false)
+}
+
+// SetDifferenceUint32 enqueues a sorted multiset difference A minus B.
+func (ops *NativeOps) SetDifferenceUint32(stream *streams.NativeStream, a, b, output, scratchA, scratchB, count *memory.Memory, n, m int) error {
+	return ops.setOperationUint32(stream, a, b, output, scratchA, scratchB, count, n, m, true)
+}
+
+func (ops *NativeOps) setOperationUint32(stream *streams.NativeStream, a, b, output, scratchA, scratchB, count *memory.Memory, n, m int, difference bool) error {
+	if n <= 0 || m <= 0 {
+		return fmt.Errorf("set input lengths must be positive")
+	}
+	buffers := []*memory.Memory{a, output, scratchA, scratchB}
+	if err := ops.validate(stream, uint64(n), buffers...); err != nil {
+		return err
+	}
+	if err := ops.validate(stream, uint64(m), b); err != nil {
+		return err
+	}
+	if err := ops.validate(stream, 1, count); err != nil {
+		return err
+	}
+	buffers = append(buffers, count)
+	for i := 1; i < len(buffers); i++ {
+		if buffers[i].Ptr() == b.Ptr() {
+			return fmt.Errorf("set output, scratch and count buffers must not alias an input")
+		}
+		for j := 0; j < i; j++ {
+			if buffers[i].Ptr() == buffers[j].Ptr() {
+				return fmt.Errorf("set output, scratch and count buffers must be distinct")
+			}
+		}
+	}
+	grid := Dim3{X: int((uint64(n) + 255) / 256), Y: 1, Z: 1}
+	block := Dim3{X: 256, Y: 1, Z: 1}
+	mode := uint32(0)
+	if difference {
+		mode = 1
+	}
+	if err := ops.setMarkUint32.Launch(stream, grid, block, 0,
+		BufferArg(a, 0), BufferArg(b, 0), BufferArg(scratchA, 0),
+		Uint32Arg(uint32(n)), Uint32Arg(uint32(m)), Uint32Arg(mode)); err != nil {
+		return err
+	}
+	src, err := ops.scanFlags(stream, scratchA, scratchB, n, grid, block)
+	if err != nil {
+		return err
+	}
+	return ops.scatterMarked.Launch(stream, grid, block, 0,
+		BufferArg(a, 0), BufferArg(src, 0), BufferArg(output, 0), BufferArg(count, 0), Uint32Arg(uint32(n)))
+}
+
+// InclusiveScan enqueues a parallel float32 prefix sum using caller-provided
+// scratch space. All three buffers must be distinct and contain n elements.
+// The scan performs O(n log n) work and uses a parallel accumulation order.
+func (ops *NativeOps) InclusiveScan(stream *streams.NativeStream, input, output, scratch *memory.Memory, n int) error {
+	return ops.scan(stream, input, output, scratch, n, false)
+}
+
+// ExclusiveScan enqueues a parallel float32 prefix sum excluding each element.
+// The buffers have the same requirements and complexity as InclusiveScan.
+func (ops *NativeOps) ExclusiveScan(stream *streams.NativeStream, input, output, scratch *memory.Memory, n int) error {
+	return ops.scan(stream, input, output, scratch, n, true)
+}
+
+func (ops *NativeOps) scan(stream *streams.NativeStream, input, output, scratch *memory.Memory, n int, exclusive bool) error {
+	if n <= 0 {
+		return fmt.Errorf("scan length must be positive")
+	}
+	if err := ops.validate(stream, uint64(n), input, output, scratch); err != nil {
+		return err
+	}
+	if input.Ptr() == output.Ptr() || input.Ptr() == scratch.Ptr() || output.Ptr() == scratch.Ptr() {
+		return fmt.Errorf("scan input, output and scratch must be distinct")
+	}
+	passes := 0
+	for offset := uint64(1); offset < uint64(n); offset *= 2 {
+		passes++
+	}
+	grid := Dim3{X: int((uint64(n) + 255) / 256), Y: 1, Z: 1}
+	block := Dim3{X: 256, Y: 1, Z: 1}
+	if passes == 0 && !exclusive {
+		return ops.scanStep.Launch(stream, grid, block, 0, BufferArg(input, 0), BufferArg(output, 0), Uint32Arg(uint32(n)), Uint32Arg(0))
+	}
+	src, dst := input, output
+	if (!exclusive && passes%2 == 0) || (exclusive && passes%2 != 0) {
+		dst = scratch
+	}
+	if exclusive {
+		if err := ops.scanShift.Launch(stream, grid, block, 0, BufferArg(src, 0), BufferArg(dst, 0), Uint32Arg(uint32(n))); err != nil {
+			return err
+		}
+		src = dst
+		if dst == output {
+			dst = scratch
+		} else {
+			dst = output
+		}
+	}
+	for offset := uint64(1); offset < uint64(n); offset *= 2 {
+		if err := ops.scanStep.Launch(stream, grid, block, 0, BufferArg(src, 0), BufferArg(dst, 0), Uint32Arg(uint32(n)), Uint32Arg(uint32(offset))); err != nil {
+			return err
+		}
+		src = dst
+		if dst == output {
+			dst = scratch
+		} else {
+			dst = output
+		}
+	}
+	return nil
+}
+
+// SortFloat32 enqueues a baseline bitonic sort into output. Scratch must be
+// distinct and contain at least the next power of two elements. Numeric values
+// sort ascending with -0 before +0; NaNs follow numbers, ordered by sign and
+// payload. The algorithm performs O(n log^2 n) work and is not stable.
+func (ops *NativeOps) SortFloat32(stream *streams.NativeStream, input, output, scratch *memory.Memory, n int) error {
+	if n <= 0 || uint64(n) > 1<<31 {
+		return fmt.Errorf("sort length must be between 1 and %d", uint64(1)<<31)
+	}
+	padded := uint64(1)
+	for padded < uint64(n) {
+		padded *= 2
+	}
+	if err := ops.validate(stream, uint64(n), input, output); err != nil {
+		return err
+	}
+	if err := ops.validate(stream, padded, scratch); err != nil {
+		return err
+	}
+	if scratch.Ptr() == input.Ptr() || scratch.Ptr() == output.Ptr() {
+		return fmt.Errorf("sort scratch must be distinct from input and output")
+	}
+	grid := Dim3{X: int((padded + 255) / 256), Y: 1, Z: 1}
+	block := Dim3{X: 256, Y: 1, Z: 1}
+	if err := ops.sortInit.Launch(stream, grid, block, 0,
+		BufferArg(input, 0), BufferArg(scratch, 0), Uint32Arg(uint32(n)), Uint32Arg(uint32(padded))); err != nil {
+		return err
+	}
+	for width := uint64(2); width <= padded; width *= 2 {
+		for stride := width / 2; stride > 0; stride /= 2 {
+			if err := ops.sortStep.Launch(stream, grid, block, 0,
+				BufferArg(scratch, 0), Uint32Arg(uint32(padded)), Uint32Arg(uint32(width)), Uint32Arg(uint32(stride))); err != nil {
+				return err
+			}
+		}
+	}
+	outputGrid := Dim3{X: int((uint64(n) + 255) / 256), Y: 1, Z: 1}
+	return ops.scanStep.Launch(stream, outputGrid, block, 0,
+		BufferArg(scratch, 0), BufferArg(output, 0), Uint32Arg(uint32(n)), Uint32Arg(0))
 }
 
 // Convolution2D enqueues valid-position cross-correlation with zero padding

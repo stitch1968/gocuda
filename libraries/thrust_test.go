@@ -2,10 +2,137 @@ package libraries
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stitch1968/gocuda/memory"
 )
+
+func TestThrustCopyRespectsCount(t *testing.T) {
+	ctx, err := CreateThrustContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyContext()
+	for _, kind := range []memory.Type{memory.TypeDevice, memory.TypeDeviceOnly} {
+		src, err := memory.AllocWithTypeAndStream(nil, 5*4, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := src.Free(); err != nil {
+				t.Error(err)
+			}
+		})
+		dst, err := memory.AllocWithTypeAndStream(nil, 5*4, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := dst.Free(); err != nil {
+				t.Error(err)
+			}
+		})
+		for _, policy := range []ExecutionPolicy{PolicyDevice, PolicyHost} {
+			if err := writeMathFloat32Memory(src, []float32{1, 2, 3, 4, 5}); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeMathFloat32Memory(dst, []float32{9, 9, 9, 9, 9}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctx.Copy(src, dst, 2, policy); err != nil {
+				t.Fatalf("type %d policy %d: %v", kind, policy, err)
+			}
+			got, err := readMathFloat32Memory(dst, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []float32{1, 2, 9, 9, 9}; !slices.Equal(got, want) {
+				t.Fatalf("type %d policy %d: got %v, want %v", kind, policy, got, want)
+			}
+		}
+	}
+}
+
+func TestThrustFillMemoryKindsAndSignedZero(t *testing.T) {
+	ctx, err := CreateThrustContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyContext()
+	for _, kind := range []memory.Type{memory.TypeHost, memory.TypePinned, memory.TypeDevice, memory.TypeDeviceOnly} {
+		data, err := memory.AllocWithTypeAndStream(nil, 3*4, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := data.Free(); err != nil {
+				t.Error(err)
+			}
+		})
+		for _, policy := range []ExecutionPolicy{PolicyDevice, PolicyHost} {
+			for _, value := range []float32{0, math.Float32frombits(0x80000000)} {
+				if err := writeMathFloat32Memory(data, []float32{1, 2, 3}); err != nil {
+					t.Fatal(err)
+				}
+				if err := ctx.Fill(data, 2, value, policy); err != nil {
+					t.Errorf("type %d policy %d value %08x: %v", kind, policy, math.Float32bits(value), err)
+					continue
+				}
+				got, err := readMathFloat32Memory(data, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if math.Float32bits(got[0]) != math.Float32bits(value) || math.Float32bits(got[1]) != math.Float32bits(value) || got[2] != 3 {
+					t.Errorf("type %d policy %d value %08x: got %08x %08x %v", kind, policy, math.Float32bits(value), math.Float32bits(got[0]), math.Float32bits(got[1]), got[2])
+				}
+			}
+			if err := writeMathFloat32Memory(data, []float32{1, 2, 3}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctx.Generate(data, 2, "zeros", policy); err != nil {
+				t.Errorf("type %d policy %d generate zeros: %v", kind, policy, err)
+				continue
+			}
+			got, err := readMathFloat32Memory(data, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, []float32{0, 0, 3}) {
+				t.Errorf("type %d policy %d generate zeros: got %v", kind, policy, got)
+			}
+		}
+	}
+}
+
+func TestThrustFillGenerateRejectInvalidCounts(t *testing.T) {
+	ctx, err := CreateThrustContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyContext()
+	data, err := memory.Alloc(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Free()
+	for _, policy := range []ExecutionPolicy{PolicyDevice, PolicyHost} {
+		for _, n := range []int{-1, 3, int(^uint(0) >> 1)} {
+			if err := ctx.Fill(data, n, 0, policy); err == nil {
+				t.Errorf("Fill with count %d and policy %d should fail", n, policy)
+			}
+			if err := ctx.Generate(data, n, "sequence", policy); err == nil {
+				t.Errorf("Generate with count %d and policy %d should fail", n, policy)
+			}
+		}
+	}
+	if err := data.Free(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Fill(data, 1, 0, PolicyDevice); err == nil {
+		t.Fatal("Fill on freed memory should fail")
+	}
+}
 
 func TestThrustDeterministicAlgorithms(t *testing.T) {
 	ctx, err := CreateThrustContext()

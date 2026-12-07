@@ -88,6 +88,13 @@ func CopyDeviceToDevice(dst, src *Memory) error {
 	return CopyDeviceToDeviceWithStream(internal.GetDefaultStream(), dst, src)
 }
 
+// CopyDeviceToDeviceN copies exactly size bytes between allocations. It is
+// blocking, rejects sizes outside either allocation, and requires explicit
+// peer-copy APIs for CUDA-backed allocations on different devices.
+func CopyDeviceToDeviceN(dst, src *Memory, size int64) error {
+	return copyDeviceToDeviceN(dst, src, size)
+}
+
 // CopyDeviceToDevicePeer performs an explicit device-to-device copy across
 // devices using peer access when available or a host bounce buffer in simulation.
 func CopyDeviceToDevicePeer(dst, src *Memory) error {
@@ -149,6 +156,13 @@ func CopyDeviceToDeviceWithStream(stream *internal.Stream, dst, src *Memory) err
 	if dst == nil || src == nil {
 		return fmt.Errorf("null pointer")
 	}
+	return copyDeviceToDeviceN(dst, src, min(dst.size, src.size))
+}
+
+func copyDeviceToDeviceN(dst, src *Memory, size int64) error {
+	if dst == nil || src == nil {
+		return fmt.Errorf("null pointer")
+	}
 	dstRetention, err := dst.Retain()
 	if err != nil {
 		return fmt.Errorf("destination allocation: %w", err)
@@ -159,11 +173,12 @@ func CopyDeviceToDeviceWithStream(stream *internal.Stream, dst, src *Memory) err
 		return fmt.Errorf("source allocation: %w", err)
 	}
 	defer srcRetention.Release()
-	if dst.size == 0 || src.size == 0 {
+	if size < 0 || size > dst.size || size > src.size {
+		return fmt.Errorf("copy size %d exceeds allocation bounds", size)
+	}
+	if size == 0 {
 		return nil
 	}
-
-	copySize := min(dst.size, src.size)
 
 	// Check if we should use real CUDA or simulation
 	if dst.cudaBacked || src.cudaBacked {
@@ -174,12 +189,12 @@ func CopyDeviceToDeviceWithStream(stream *internal.Stream, dst, src *Memory) err
 		if src.cudaBacked {
 			deviceID = src.deviceID
 		}
-		return internal.CudaMemcpyOnDevice(dst.ptr, src.ptr, copySize, internal.MemcpyKindDefault, deviceID)
+		return internal.CudaMemcpyOnDevice(dst.ptr, src.ptr, size, internal.MemcpyKindDefault, deviceID)
 	}
 
 	// Use simulation
 	if dst.data != nil && src.data != nil {
-		copy(dst.data[:copySize], src.data[:copySize])
+		copy(dst.data[:size], src.data[:size])
 	}
 
 	return nil

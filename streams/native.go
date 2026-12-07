@@ -18,13 +18,51 @@ var ErrNativeCUDAUnavailable = errors.New("native CUDA is unavailable")
 // ErrNativeStreamClosed indicates that the stream has already been closed.
 var ErrNativeStreamClosed = errors.New("native stream is closed")
 
+// ErrNativeStreamInUse indicates that another resource retains the stream.
+var ErrNativeStreamInUse = errors.New("native stream is in use")
+
 // NativeStream is a CUDA stream, distinct from the host callback Stream.
 // Call Close after all associated plans and buffers are no longer in use.
 type NativeStream struct {
-	mu       sync.Mutex
-	handle   unsafe.Pointer
-	deviceID int
-	pending  []*memory.Retention
+	mu         sync.Mutex
+	handle     unsafe.Pointer
+	deviceID   int
+	pending    []*memory.Retention
+	retentions int
+}
+
+// NativeStreamRetention prevents stream closure until Release is called.
+type NativeStreamRetention struct {
+	state *nativeStreamRetentionState
+}
+
+type nativeStreamRetentionState struct {
+	stream   *NativeStream
+	released atomic.Bool
+}
+
+// Retain prevents Close while a consumer has outstanding work on the stream.
+func (s *NativeStream) Retain() (*NativeStreamRetention, error) {
+	if s == nil {
+		return nil, fmt.Errorf("nil native stream")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handle == nil {
+		return nil, ErrNativeStreamClosed
+	}
+	s.retentions++
+	return &NativeStreamRetention{state: &nativeStreamRetentionState{stream: s}}, nil
+}
+
+// Release relinquishes a retention and is safe to call more than once.
+func (r *NativeStreamRetention) Release() {
+	if r == nil || r.state == nil || !r.state.released.CompareAndSwap(false, true) {
+		return
+	}
+	r.state.stream.mu.Lock()
+	r.state.stream.retentions--
+	r.state.stream.mu.Unlock()
 }
 
 // NewNativeStream creates a CUDA stream on deviceID. It does not silently
@@ -168,6 +206,9 @@ func (s *NativeStream) Close() error {
 	defer s.mu.Unlock()
 	if s.handle == nil {
 		return nil
+	}
+	if s.retentions != 0 {
+		return ErrNativeStreamInUse
 	}
 	return internal.RunOnDevice(s.deviceID, func() error {
 		if err := synchronizeNativeStream(s.handle); err != nil {

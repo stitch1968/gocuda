@@ -93,8 +93,12 @@ $binRoots = Resolve-SearchRoots -Candidates $defaultBinRoots -ExtraEnvVar 'GOCUD
 
 if (-not $SkipVerify) {
 	$verifyScript = Join-Path $PSScriptRoot 'verify_windows_cuda_native_env.ps1'
-	if (Test-Path $verifyScript) {
-		& $verifyScript -Strict
+	if (-not (Test-Path -LiteralPath $verifyScript -PathType Leaf)) {
+		throw "CUDA environment verifier not found: $verifyScript"
+	}
+	& $verifyScript -Strict
+	if ($LASTEXITCODE -ne 0) {
+		exit $LASTEXITCODE
 	}
 }
 

@@ -272,10 +272,13 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | CreateConvolutionDescriptor | CreateConvolutionDescriptor creates a convolution descriptor |
 | github.com/stitch1968/gocuda/libraries | CreateCuTensorDescriptor | CreateCuTensorDescriptor creates a tensor descriptor |
 | github.com/stitch1968/gocuda/libraries | CreateCuTensorHandle | CreateCuTensorHandle creates a new cuTENSOR handle |
+| github.com/stitch1968/gocuda/libraries | CreateNativeCuTensorHandleOnDevice | Creates a device-bound handle that rejects cuTENSOR fallbacks. |
 | github.com/stitch1968/gocuda/libraries | CreateCutlassConv | CreateCutlassConv creates a CUTLASS convolution operation handle |
 | github.com/stitch1968/gocuda/libraries | CreateCutlassGemm | CreateCutlassGemm creates a CUTLASS GEMM operation handle |
 | github.com/stitch1968/gocuda/libraries | CreateDNNHandle | CreateDNNHandle creates a cuDNN library handle |
 | github.com/stitch1968/gocuda/libraries | CreateNativeDNNHandleOnDevice | Creates a device-bound native-only cuDNN handle. |
+| github.com/stitch1968/gocuda/libraries | CreateNativeThrustContextOnDevice | Creates a native-only GPU algorithm context on the selected device. |
+| github.com/stitch1968/gocuda/libraries | CreateNativeStridedCuTensorDescriptor | Creates a validated non-overlapping strided tensor descriptor for native-only cuTENSOR handles. |
 | github.com/stitch1968/gocuda/libraries | CreateDSSHandle | CreateDSSHandle creates a new cuDSS solver handle |
 | github.com/stitch1968/gocuda/libraries | CreateDSSMatrix | CreateDSSMatrix creates a DSS matrix from sparse data |
 | github.com/stitch1968/gocuda/libraries | CreateNativeDSSHandleOnDevice | Creates a device-bound strict-native cuDSS handle. |
@@ -323,11 +326,14 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.CreateContractionPlan | CreateContractionPlan creates an optimized execution plan for tensor contraction |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.Destroy | Destroy cleans up cuTENSOR handle resources |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.ExecuteContractionPlan | ExecuteContractionPlan executes a pre-compiled contraction plan |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.Synchronize | Waits for pending native work and retries failed cleanup. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorContraction | TensorContraction performs general tensor contraction |
-| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorCopy | TensorCopy performs tensor copy with potential layout conversion |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorCopy | Copies in logical row-major order; native-only handles support equal-shape device layout conversion. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorCopyAsync | Enqueues native-only equal-shape copy or layout conversion on a same-device stream. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseAdd | TensorElementwiseAdd performs element-wise addition |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseMul | TensorElementwiseMul performs element-wise multiplication |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorPermute | TensorPermute performs tensor permutation (transpose generalization) |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorPermuteAsync | Enqueues native-only permutation on a same-device stream; synchronize the handle before releasing retained resources. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorReduce | TensorReduce performs tensor reduction along specified modes |
 | github.com/stitch1968/gocuda/libraries | CutlassConvHandle.CutlassConv | CutlassConv performs convolution using CUTLASS |
 | github.com/stitch1968/gocuda/libraries | CutlassConvHandle.Destroy | Destroy cleans up convolution handle resources |
@@ -350,12 +356,13 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Backend | Reports the cuDSS handle backend. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Destroy | Destroy cleans up DSS handle resources |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Factor | Factor performs numerical factorization |
-| github.com/stitch1968/gocuda/libraries | DSSHandle.GetDeterminant | GetDeterminant computes the determinant of the factored matrix |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.GetDeterminant | Returns the determinant, or ErrDSSDeterminantUnavailable when disabled. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.GetInertia | Returns ErrDSSInertiaUnavailable for supported factorization modes. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Refactor | Refactor updates the numerical factorization with new values |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Solve | Solve solves the linear system Ax = b |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.SolveMultiple | Solves multiple right-hand sides and reports diagnostics per solution. |
 | github.com/stitch1968/gocuda/libraries | ErrDSSInertiaUnavailable | Indicates that cuDSS inertia is not measured by this wrapper. |
+| github.com/stitch1968/gocuda/libraries | ErrDSSDeterminantUnavailable | Indicates determinant calculation was disabled by DSSConfig.SkipDeterminant. |
 | github.com/stitch1968/gocuda/libraries | ErrDSSNativeOperationUnsupported | Indicates that strict-native cuDSS cannot execute a requested operation or configuration. |
 | github.com/stitch1968/gocuda/libraries | DSSMatrix.Destroy | Destroy cleans up DSS matrix resources |
 | github.com/stitch1968/gocuda/libraries | DecodeJpeg2000Image | DecodeJpeg2000Image provides a simple interface for JPEG2000 decoding |
@@ -498,6 +505,18 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | TensorElementwiseOp | TensorElementwiseOp performs element-wise operations on tensors |
 | github.com/stitch1968/gocuda/libraries | TensorMatMul | TensorMatMul performs matrix multiplication using tensor operations |
 | github.com/stitch1968/gocuda/libraries | TensorPlan.Destroy | Destroy destroys a tensor plan and frees its resources |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAdd | Enqueues float32 elementwise addition on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Sum | Enqueues a nondeterministic float32 sum on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.CountEqual | Enqueues a float32 equality count into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.FindFirst | Enqueues the first matching float32 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SelectEqual | Stably selects float32 values equal to a target, with device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.PartitionEqual | Stably partitions float32 values by equality, with device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SetIntersectionUint32 | Intersects sorted uint32 multisets using device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SetDifferenceUint32 | Computes sorted uint32 multiset difference using device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.InclusiveScan | Enqueues a float32 inclusive scan using caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ExclusiveScan | Enqueues a float32 exclusive scan using caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Sort | Enqueues an unstable baseline float32 bitonic sort with caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Close | Synchronizes outstanding work and unloads GPU kernels. |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.Copy | Copy copies elements from source to destination |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.CopyIf | CopyIf copies elements that satisfy predicate |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.Count | Count counts occurrences of value |
@@ -682,10 +701,12 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/streams | NativeEvent.Query | Query reports whether a recorded event has completed. |
 | github.com/stitch1968/gocuda/streams | NativeEvent.Record | Record enqueues an event on a native stream. |
 | github.com/stitch1968/gocuda/streams | NativeEvent.Synchronize | Synchronize waits for the recorded event. |
-| github.com/stitch1968/gocuda/streams | NativeStream.Close | Close waits for device work and destroys the stream. |
+| github.com/stitch1968/gocuda/streams | NativeStream.Close | Close waits for device work and destroys the stream unless retained by another resource. |
 | github.com/stitch1968/gocuda/streams | NativeStream.CopyAsync | CopyAsync queues a copy between device, managed, or pinned buffers. |
 | github.com/stitch1968/gocuda/streams | NativeStream.DeviceID | DeviceID returns the stream device. |
 | github.com/stitch1968/gocuda/streams | NativeStream.EnqueueWithBuffers | EnqueueWithBuffers retains buffers during a native stream submission. |
+| github.com/stitch1968/gocuda/streams | NativeStream.Retain | Prevents stream closure until the retention is released. |
+| github.com/stitch1968/gocuda/streams | NativeStreamRetention.Release | Releases a stream retention idempotently. |
 | github.com/stitch1968/gocuda/streams | NativeStream.Synchronize | Synchronize waits for queued device operations. |
 | github.com/stitch1968/gocuda/streams | NativeStream.WaitEvent | WaitEvent makes the stream wait for a recorded CUDA event. |
 | github.com/stitch1968/gocuda/streams | NativeStream.WithNativeHandle | WithNativeHandle runs a callback with a protected CUDA stream handle. |
