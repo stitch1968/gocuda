@@ -18,6 +18,116 @@ func TestCuTensorNativeConstructorRequiresCUDA(t *testing.T) {
 	}
 }
 
+func TestCuTensorReductionAndPermutationBackend(t *testing.T) {
+	handle, err := createDeterministicCuTensorHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Destroy(); err != nil {
+			t.Error(err)
+		}
+	})
+	desc, err := CreateCuTensorDescriptor(TensorFloat32, []int{2, 2}, TensorLayoutRowMajor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reduced, err := CreateCuTensorDescriptor(TensorFloat32, []int{2}, TensorLayoutRowMajor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := memory.Alloc(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := input.Free(); err != nil {
+			t.Error(err)
+		}
+	})
+	output, err := memory.Alloc(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := output.Free(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := writeMathFloat32Memory(input, []float32{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := handle.TensorReduceWithBackend(1, input, desc, 0, output, reduced, []int{1}, TensorReduceSum)
+	if err != nil || backend != ImplementationModeValidatedGo {
+		t.Fatalf("reduction backend = %q, error = %v", backend, err)
+	}
+	got, err := readMathFloat32Memory(output, 2)
+	if err != nil || len(got) != 2 || got[0] != 3 || got[1] != 7 {
+		t.Fatalf("reduction result = %v, error = %v", got, err)
+	}
+	backend, err = handle.TensorPermuteWithBackend(1, input, desc, output, desc, []int{1, 0})
+	if err != nil || backend != ImplementationModeValidatedGo {
+		t.Fatalf("permutation backend = %q, error = %v", backend, err)
+	}
+	got, err = readMathFloat32Memory(output, 4)
+	if err != nil || len(got) != 4 || got[0] != 1 || got[1] != 3 || got[2] != 2 || got[3] != 4 {
+		t.Fatalf("permutation result = %v, error = %v", got, err)
+	}
+	for _, test := range []struct {
+		name string
+		run  func() (LibraryImplementationMode, error)
+		want []float32
+	}{
+		{"add", func() (LibraryImplementationMode, error) {
+			return handle.TensorElementwiseAddWithBackend(1, input, desc, 1, input, desc, 0, output, desc)
+		}, []float32{2, 4, 6, 8}},
+		{"multiply", func() (LibraryImplementationMode, error) {
+			return handle.TensorElementwiseMulWithBackend(1, input, desc, 1, input, desc, 0, output, desc)
+		}, []float32{1, 4, 9, 16}},
+		{"copy", func() (LibraryImplementationMode, error) {
+			return handle.TensorCopyWithBackend(2, input, desc, output, desc)
+		}, []float32{2, 4, 6, 8}},
+	} {
+		backend, err = test.run()
+		if err != nil || backend != ImplementationModeValidatedGo {
+			t.Fatalf("%s backend = %q, error = %v", test.name, backend, err)
+		}
+		got, err = readMathFloat32Memory(output, 4)
+		if err != nil || len(got) != len(test.want) {
+			t.Fatalf("%s result = %v, error = %v", test.name, got, err)
+		}
+		for i, value := range got {
+			if value != test.want[i] {
+				t.Fatalf("%s result[%d] = %v, want %v", test.name, i, value, test.want[i])
+			}
+		}
+	}
+	backend, err = handle.TensorReduceWithBackend(1, nil, desc, 0, output, reduced, []int{1}, TensorReduceSum)
+	if err == nil || backend != "" {
+		t.Fatalf("invalid reduction backend = %q, error = %v", backend, err)
+	}
+	backend, err = handle.TensorPermuteWithBackend(1, input, desc, output, desc, []int{0, 0})
+	if err == nil || backend != "" {
+		t.Fatalf("invalid permutation backend = %q, error = %v", backend, err)
+	}
+	for name, run := range map[string]func() (LibraryImplementationMode, error){
+		"add": func() (LibraryImplementationMode, error) {
+			return handle.TensorElementwiseAddWithBackend(1, nil, desc, 1, input, desc, 0, output, desc)
+		},
+		"multiply": func() (LibraryImplementationMode, error) {
+			return handle.TensorElementwiseMulWithBackend(1, nil, desc, 1, input, desc, 0, output, desc)
+		},
+		"copy": func() (LibraryImplementationMode, error) {
+			return handle.TensorCopyWithBackend(1, nil, desc, output, desc)
+		},
+	} {
+		backend, err = run()
+		if err == nil || backend != "" {
+			t.Fatalf("invalid %s backend = %q, error = %v", name, backend, err)
+		}
+	}
+}
+
 func TestCuTensorDescriptorRejectsInvalidSizes(t *testing.T) {
 	maxInt := int(^uint(0) >> 1)
 	tests := []struct {

@@ -54,7 +54,7 @@ func TestThrustNativeCopyFillGenerate(t *testing.T) {
 	if err := writeMathFloat32Memory(src, []float32{1, 2, 3, 4}); err != nil {
 		t.Fatalf("write src failed: %v", err)
 	}
-	if err := ctx.Copy(src, dst, 4, PolicyDevice); err != nil {
+	if err := ctx.Copy(src, dst, 4, PolicyCudaStrict); err != nil {
 		t.Fatalf("Copy failed: %v", err)
 	}
 	values, err := readMathFloat32Memory(dst, 4)
@@ -67,7 +67,7 @@ func TestThrustNativeCopyFillGenerate(t *testing.T) {
 		}
 	}
 
-	if err := ctx.Fill(dst, 4, 0, PolicyDevice); err != nil {
+	if err := ctx.Fill(dst, 4, 0, PolicyCudaStrict); err != nil {
 		t.Fatalf("Fill failed: %v", err)
 	}
 	values, err = readMathFloat32Memory(dst, 4)
@@ -77,6 +77,37 @@ func TestThrustNativeCopyFillGenerate(t *testing.T) {
 	for index, value := range values {
 		if value != 0 {
 			t.Fatalf("unexpected fill[%d]: got %v want 0", index, value)
+		}
+	}
+
+	if err := ctx.Generate(dst, 4, "zeros", PolicyCudaStrict); err != nil {
+		t.Fatalf("strict Generate zeros failed: %v", err)
+	}
+	if err := ctx.Fill(dst, 4, 1, PolicyCudaStrict); err != nil {
+		t.Fatalf("strict nonzero Fill failed: %v", err)
+	}
+	values, err = readMathFloat32Memory(dst, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, value := range values {
+		if value != 1 {
+			t.Fatalf("strict nonzero fill[%d] = %v, want 1", index, value)
+		}
+	}
+	if err := writeMathFloat32Memory(dst, []float32{3, 1, 4, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Sort(dst, 4, PolicyCudaStrict); err != nil {
+		t.Fatalf("strict Sort failed: %v", err)
+	}
+	values, err = readMathFloat32Memory(dst, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, want := range []float32{1, 2, 3, 4} {
+		if values[index] != want {
+			t.Fatalf("strict sort[%d] = %v, want %v", index, values[index], want)
 		}
 	}
 

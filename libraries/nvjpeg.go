@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"runtime"
 	"sync"
 
@@ -59,10 +60,16 @@ type JpegDecoderState struct {
 
 // JpegEncoderState encoder state
 type JpegEncoderState struct {
+	mu           sync.Mutex
 	handle       *memory.Memory
 	backend      JpegBackend
 	stream       *memory.Memory
 	quality      int
+	deviceID     int
+	destroyed    bool
+	closing      bool
+	pending      []*memory.Memory
+	retentions   []*memory.Retention
 	nativeHandle uintptr
 	nativeState  uintptr
 	nativeParams uintptr
@@ -70,6 +77,10 @@ type JpegEncoderState struct {
 }
 
 var errNVJPEGUnsupported = errors.New("nvjpeg native path unsupported for requested parameters")
+
+// ErrNVJPEGNativeOperationUnsupported indicates that a native-only JPEG
+// operation cannot run with the state or parameters supplied.
+var ErrNVJPEGNativeOperationUnsupported = errors.New("nvjpeg native operation unsupported")
 
 // JpegDecodeParams decode parameters
 type JpegDecodeParams struct {
@@ -88,7 +99,7 @@ type JpegEncodeParams struct {
 	InputFormat      JpegFormat
 	Quality          int
 	OptimizedHuffman bool
-	RestartInterval  int
+	RestartInterval  int // Nonzero intervals require a native hardware encoder; unsupported backends return an error.
 }
 
 // CreateJpegDecoder creates a new JPEG decoder
@@ -151,7 +162,26 @@ func CreateJpegEncoder(backend JpegBackend) (*JpegEncoderState, error) {
 	}
 	defaultQuality := 90
 	if cuda.ShouldUseCuda() && nvjpegNativeAvailable() {
-		return createNativeJpegEncoder(backend, defaultQuality)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		deviceID, err := internal.CurrentDevice()
+		if err != nil {
+			return nil, err
+		}
+		var encoder *JpegEncoderState
+		err = internal.RunOnDevice(deviceID, func() error {
+			var createErr error
+			encoder, createErr = createNativeJpegEncoder(backend, defaultQuality)
+			return createErr
+		})
+		if err != nil {
+			if encoder != nil {
+				err = errors.Join(err, internal.RunOnDevice(deviceID, func() error { return destroyNativeJpegEncoder(encoder) }))
+			}
+			return nil, err
+		}
+		encoder.deviceID = deviceID
+		return encoder, nil
 	}
 	return createDeterministicJpegEncoder(backend, defaultQuality)
 }
@@ -179,17 +209,40 @@ func createDeterministicJpegEncoder(backend JpegBackend, quality int) (*JpegEnco
 
 // DecodeJpeg decodes a JPEG image from byte data
 func (decoder *JpegDecoderState) DecodeJpeg(jpegData []byte, params JpegDecodeParams) (*memory.Memory, int, int, error) {
+	output, width, height, _, err := decoder.DecodeJpegWithBackend(jpegData, params)
+	return output, width, height, err
+}
+
+// DecodeJpegWithBackend reports the implementation used for a successful
+// decode. Crop, scale and unsupported native formats can use the Go fallback.
+// On error, the implementation mode is empty.
+func (decoder *JpegDecoderState) DecodeJpegWithBackend(jpegData []byte, params JpegDecodeParams) (*memory.Memory, int, int, LibraryImplementationMode, error) {
+	return decoder.decodeJpeg(jpegData, params, false)
+}
+
+// DecodeJpegNative decodes using nvJPEG without falling back to Go.
+// The decoder must be native and the requested parameters must be supported
+// by its native path. Unsupported requests return ErrNVJPEGNativeOperationUnsupported.
+func (decoder *JpegDecoderState) DecodeJpegNative(jpegData []byte, params JpegDecodeParams) (*memory.Memory, int, int, error) {
+	output, width, height, _, err := decoder.decodeJpeg(jpegData, params, true)
+	return output, width, height, err
+}
+
+func (decoder *JpegDecoderState) decodeJpeg(jpegData []byte, params JpegDecodeParams, nativeOnly bool) (*memory.Memory, int, int, LibraryImplementationMode, error) {
 	if decoder == nil {
-		return nil, 0, 0, fmt.Errorf("nil JPEG decoder")
+		return nil, 0, 0, "", fmt.Errorf("nil JPEG decoder")
 	}
 	decoder.mu.Lock()
 	defer decoder.mu.Unlock()
 	if decoder.destroyed {
-		return nil, 0, 0, fmt.Errorf("JPEG decoder has been destroyed")
+		return nil, 0, 0, "", fmt.Errorf("JPEG decoder has been destroyed")
+	}
+	if nativeOnly && !decoder.native {
+		return nil, 0, 0, "", fmt.Errorf("%w: decoder has no native backend", ErrNVJPEGNativeOperationUnsupported)
 	}
 	if decoder.native {
 		if err := decoder.synchronizeLocked(); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, "", err
 		}
 		var output *memory.Memory
 		var width, height int
@@ -199,7 +252,7 @@ func (decoder *JpegDecoderState) DecodeJpeg(jpegData []byte, params JpegDecodePa
 			return decodeErr
 		})
 		if err == nil {
-			return output, width, height, nil
+			return output, width, height, ImplementationModeNativeCUDA, nil
 		}
 		if output != nil {
 			if freeErr := output.Free(); freeErr != nil {
@@ -208,10 +261,17 @@ func (decoder *JpegDecoderState) DecodeJpeg(jpegData []byte, params JpegDecodePa
 			}
 		}
 		if err != errNVJPEGUnsupported {
-			return nil, 0, 0, err
+			return nil, 0, 0, "", err
+		}
+		if nativeOnly {
+			return nil, 0, 0, "", fmt.Errorf("%w: requested parameters", ErrNVJPEGNativeOperationUnsupported)
 		}
 	}
-	return decodeJpegDeterministic(jpegData, params)
+	output, width, height, err := decodeJpegDeterministic(jpegData, params)
+	if err != nil {
+		return nil, 0, 0, "", err
+	}
+	return output, width, height, ImplementationModeValidatedGo, nil
 }
 
 func decodeJpegDeterministic(jpegData []byte, params JpegDecodeParams) (*memory.Memory, int, int, error) {
@@ -294,16 +354,76 @@ func (decoder *JpegDecoderState) DecodeJpegBatch(jpegDataList [][]byte, params J
 
 // EncodeJpeg encodes image data to JPEG format
 func (encoder *JpegEncoderState) EncodeJpeg(imageData *memory.Memory, width, height int, params JpegEncodeParams) ([]byte, error) {
-	if encoder != nil && encoder.native {
-		encoded, err := encodeNativeJpeg(encoder, imageData, width, height, params)
+	encoded, _, err := encoder.EncodeJpegWithBackend(imageData, width, height, params)
+	return encoded, err
+}
+
+// EncodeJpegWithBackend reports the implementation used on success. On
+// error, the implementation mode is empty.
+func (encoder *JpegEncoderState) EncodeJpegWithBackend(imageData *memory.Memory, width, height int, params JpegEncodeParams) ([]byte, LibraryImplementationMode, error) {
+	return encoder.encodeJpeg(imageData, width, height, params, false)
+}
+
+// EncodeJpegNative encodes using nvJPEG without falling back to Go. It applies
+// optimized Huffman and supports restart intervals with the hardware encoder.
+// Unsupported requests return ErrNVJPEGNativeOperationUnsupported.
+func (encoder *JpegEncoderState) EncodeJpegNative(imageData *memory.Memory, width, height int, params JpegEncodeParams) ([]byte, error) {
+	encoded, _, err := encoder.encodeJpeg(imageData, width, height, params, true)
+	return encoded, err
+}
+
+func (encoder *JpegEncoderState) encodeJpeg(imageData *memory.Memory, width, height int, params JpegEncodeParams, nativeOnly bool) ([]byte, LibraryImplementationMode, error) {
+	if encoder == nil {
+		return nil, "", fmt.Errorf("nil JPEG encoder")
+	}
+	encoder.mu.Lock()
+	defer encoder.mu.Unlock()
+	if encoder.destroyed || encoder.closing {
+		return nil, "", fmt.Errorf("JPEG encoder is closing or has been destroyed")
+	}
+	if nativeOnly && !encoder.native {
+		return nil, "", fmt.Errorf("%w: encoder has no native backend", ErrNVJPEGNativeOperationUnsupported)
+	}
+	if params.RestartInterval < 0 || params.RestartInterval > 65535 {
+		return nil, "", fmt.Errorf("JPEG restart interval must be between 0 and 65535")
+	}
+	if params.RestartInterval != 0 && (!encoder.native || encoder.backend != JpegBackendHardware) {
+		return nil, "", fmt.Errorf("%w: restart intervals require native hardware encoding", ErrNVJPEGNativeOperationUnsupported)
+	}
+	if encoder.native {
+		if err := encoder.synchronizeLocked(); err != nil {
+			return nil, "", err
+		}
+		retention, err := imageData.Retain()
+		if err != nil {
+			return nil, "", err
+		}
+		encoder.retentions = append(encoder.retentions, retention)
+		var encoded []byte
+		err = internal.RunOnDevice(encoder.deviceID, func() error {
+			var encodeErr error
+			encoded, encodeErr = encodeNativeJpeg(encoder, imageData, width, height, params, nativeOnly)
+			return encodeErr
+		})
+		syncErr := encoder.synchronizeLocked()
+		if syncErr != nil {
+			return nil, "", errors.Join(err, syncErr)
+		}
 		if err == nil {
-			return encoded, nil
+			return encoded, ImplementationModeNativeCUDA, nil
 		}
 		if !errors.Is(err, errNVJPEGUnsupported) {
-			return nil, err
+			return nil, "", err
+		}
+		if nativeOnly {
+			return nil, "", fmt.Errorf("%w: requested parameters", ErrNVJPEGNativeOperationUnsupported)
 		}
 	}
-	return encodeJpegDeterministic(imageData, width, height, params, encoder.quality)
+	encoded, err := encodeJpegDeterministic(imageData, width, height, params, encoder.quality)
+	if err != nil {
+		return nil, "", err
+	}
+	return encoded, ImplementationModeValidatedGo, nil
 }
 
 func encodeJpegDeterministic(imageData *memory.Memory, width, height int, params JpegEncodeParams, defaultQuality int) ([]byte, error) {
@@ -326,7 +446,13 @@ func encodeJpegDeterministic(imageData *memory.Memory, width, height int, params
 		channels = 3
 	}
 
+	if width > math.MaxInt/channels/height {
+		return nil, fmt.Errorf("JPEG dimensions exceed supported input size")
+	}
 	expectedSize := width * height * channels
+	if imageData.Size() < int64(expectedSize) {
+		return nil, fmt.Errorf("JPEG input buffer is too small")
+	}
 
 	hostBytes := make([]byte, expectedSize)
 	if err := memory.CopyDeviceToHost(hostBytes, imageData); err != nil {
@@ -354,6 +480,14 @@ func encodeJpegDeterministic(imageData *memory.Memory, width, height int, params
 
 // SetQuality sets the JPEG encoding quality (0-100)
 func (encoder *JpegEncoderState) SetQuality(quality int) error {
+	if encoder == nil {
+		return fmt.Errorf("nil JPEG encoder")
+	}
+	encoder.mu.Lock()
+	defer encoder.mu.Unlock()
+	if encoder.destroyed || encoder.closing {
+		return fmt.Errorf("JPEG encoder is closing or has been destroyed")
+	}
 	if quality < 0 || quality > 100 {
 		return fmt.Errorf("quality must be between 0 and 100, got %d", quality)
 	}
@@ -465,19 +599,84 @@ func (decoder *JpegDecoderState) Destroy() error {
 	return nil
 }
 
+// Synchronize retries cleanup retained after a failed native encode
+// synchronization. Successful EncodeJpeg calls already complete before return.
+func (encoder *JpegEncoderState) Synchronize() error {
+	if encoder == nil {
+		return fmt.Errorf("nil JPEG encoder")
+	}
+	encoder.mu.Lock()
+	defer encoder.mu.Unlock()
+	if encoder.destroyed {
+		return fmt.Errorf("JPEG encoder has been destroyed")
+	}
+	return encoder.synchronizeLocked()
+}
+
+func (encoder *JpegEncoderState) synchronizeLocked() error {
+	if !encoder.native || len(encoder.retentions)+len(encoder.pending) == 0 {
+		return nil
+	}
+	if err := internal.CudaDefaultStreamSynchronizeOnDevice(encoder.deviceID); err != nil {
+		return err
+	}
+	for _, retention := range encoder.retentions {
+		retention.Release()
+	}
+	encoder.retentions = nil
+	var errs []error
+	remaining := encoder.pending[:0]
+	for _, buffer := range encoder.pending {
+		if err := buffer.Free(); err != nil {
+			remaining = append(remaining, buffer)
+			errs = append(errs, err)
+		}
+	}
+	encoder.pending = remaining
+	return errors.Join(errs...)
+}
+
 // Destroy cleans up encoder resources
 func (encoder *JpegEncoderState) Destroy() error {
-	if encoder != nil && encoder.native {
-		return destroyNativeJpegEncoder(encoder)
+	if encoder == nil {
+		return fmt.Errorf("nil JPEG encoder")
+	}
+	encoder.mu.Lock()
+	defer encoder.mu.Unlock()
+	if encoder.destroyed {
+		return nil
+	}
+	encoder.closing = true
+	if encoder.native {
+		if err := encoder.synchronizeLocked(); err != nil {
+			return err
+		}
+		destroyed := false
+		err := internal.RunOnDevice(encoder.deviceID, func() error {
+			if err := destroyNativeJpegEncoder(encoder); err != nil {
+				return err
+			}
+			destroyed = true
+			return nil
+		})
+		if destroyed {
+			encoder.destroyed = true
+		}
+		return err
 	}
 	if encoder.handle != nil {
-		_ = encoder.handle.Free()
+		if err := encoder.handle.Free(); err != nil {
+			return err
+		}
 		encoder.handle = nil
 	}
 	if encoder.stream != nil {
-		_ = encoder.stream.Free()
+		if err := encoder.stream.Free(); err != nil {
+			return err
+		}
 		encoder.stream = nil
 	}
+	encoder.destroyed = true
 	return nil
 }
 

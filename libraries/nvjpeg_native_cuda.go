@@ -74,6 +74,14 @@ static nvjpegStatus_t setEncoderSamplingFactorsWrapper(nvjpegEncoderParams_t par
 	return nvjpegEncoderParamsSetSamplingFactors(params, subsampling, NULL);
 }
 
+static nvjpegStatus_t setEncoderHuffmanWrapper(nvjpegEncoderParams_t params, int optimized) {
+	return nvjpegEncoderParamsSetOptimizedHuffman(params, optimized, NULL);
+}
+
+static nvjpegStatus_t setEncoderRestartIntervalWrapper(nvjpegEncoderParams_t params, unsigned int interval) {
+	return nvjpegEncoderParamsSetRestartInterval(params, interval, NULL);
+}
+
 static nvjpegStatus_t encodeImageWrapper(nvjpegHandle_t handle, nvjpegEncoderState_t state, nvjpegEncoderParams_t params, nvjpegImage_t* image, int format, int width, int height) {
 	return nvjpegEncodeImage(handle, state, params, image, (nvjpegInputFormat_t)format, width, height, NULL);
 }
@@ -175,41 +183,32 @@ func createNativeJpegEncoder(backend JpegBackend, quality int) (*JpegEncoderStat
 	if status := C.createNVJPEGHandle(&handle); status != C.NVJPEG_STATUS_SUCCESS {
 		return nil, nvjpegError("nvjpegCreateSimple", status)
 	}
-
-	var state C.nvjpegEncoderState_t
-	if status := C.createEncoderStateWithBackendWrapper(handle, &state, nativeNVJPEGEncoderBackend(backend)); status != C.NVJPEG_STATUS_SUCCESS {
-		_ = C.destroyNVJPEGHandle(handle)
-		return nil, nvjpegError("nvjpegEncoderStateCreateWithBackend", status)
-	}
-
-	var params C.nvjpegEncoderParams_t
-	if status := C.createEncoderParamsWrapper(handle, &params); status != C.NVJPEG_STATUS_SUCCESS {
-		_ = C.destroyEncoderStateWrapper(state)
-		_ = C.destroyNVJPEGHandle(handle)
-		return nil, nvjpegError("nvjpegEncoderParamsCreate", status)
-	}
-
-	if status := C.setEncoderQualityWrapper(params, C.int(quality)); status != C.NVJPEG_STATUS_SUCCESS {
-		_ = C.destroyEncoderParamsWrapper(params)
-		_ = C.destroyEncoderStateWrapper(state)
-		_ = C.destroyNVJPEGHandle(handle)
-		return nil, nvjpegError("nvjpegEncoderParamsSetQuality", status)
-	}
-	if status := C.setEncoderSamplingFactorsWrapper(params, C.NVJPEG_CSS_444); status != C.NVJPEG_STATUS_SUCCESS {
-		_ = C.destroyEncoderParamsWrapper(params)
-		_ = C.destroyEncoderStateWrapper(state)
-		_ = C.destroyNVJPEGHandle(handle)
-		return nil, nvjpegError("nvjpegEncoderParamsSetSamplingFactors", status)
-	}
-
-	return &JpegEncoderState{
+	encoder := &JpegEncoderState{
 		backend:      backend,
 		quality:      quality,
 		nativeHandle: nvjpegHandleToUintptr(handle),
-		nativeState:  nvjpegEncoderStateToUintptr(state),
-		nativeParams: nvjpegEncoderParamsToUintptr(params),
 		native:       true,
-	}, nil
+	}
+
+	var state C.nvjpegEncoderState_t
+	if status := C.createEncoderStateWithBackendWrapper(handle, &state, nativeNVJPEGEncoderBackend(backend)); status != C.NVJPEG_STATUS_SUCCESS {
+		return encoder, nvjpegError("nvjpegEncoderStateCreateWithBackend", status)
+	}
+	encoder.nativeState = nvjpegEncoderStateToUintptr(state)
+
+	var params C.nvjpegEncoderParams_t
+	if status := C.createEncoderParamsWrapper(handle, &params); status != C.NVJPEG_STATUS_SUCCESS {
+		return encoder, nvjpegError("nvjpegEncoderParamsCreate", status)
+	}
+	encoder.nativeParams = nvjpegEncoderParamsToUintptr(params)
+
+	if status := C.setEncoderQualityWrapper(params, C.int(quality)); status != C.NVJPEG_STATUS_SUCCESS {
+		return encoder, nvjpegError("nvjpegEncoderParamsSetQuality", status)
+	}
+	if status := C.setEncoderSamplingFactorsWrapper(params, C.NVJPEG_CSS_444); status != C.NVJPEG_STATUS_SUCCESS {
+		return encoder, nvjpegError("nvjpegEncoderParamsSetSamplingFactors", status)
+	}
+	return encoder, nil
 }
 
 func decodeNativeJpeg(decoder *JpegDecoderState, jpegData []byte, params JpegDecodeParams) (*memory.Memory, int, int, error) {
@@ -279,7 +278,7 @@ func decodeNativeJpeg(decoder *JpegDecoderState, jpegData []byte, params JpegDec
 	return output, width, height, nil
 }
 
-func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width, height int, params JpegEncodeParams) ([]byte, error) {
+func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width, height int, params JpegEncodeParams, applyOptions bool) ([]byte, error) {
 	if imageData == nil {
 		return nil, fmt.Errorf("image data cannot be nil")
 	}
@@ -290,6 +289,22 @@ func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width
 	nativeFormat, channels, err := nativeNVJPEGInputFormat(params.InputFormat)
 	if err != nil {
 		return nil, err
+	}
+	if width > math.MaxInt32 || height > math.MaxInt32 ||
+		uint64(width)*uint64(channels) > math.MaxUint32 ||
+		uint64(width)*uint64(height) > uint64(math.MaxInt64)/uint64(channels) {
+		return nil, fmt.Errorf("JPEG dimensions exceed supported input size")
+	}
+	if imageData.Size() < int64(uint64(width)*uint64(height)*uint64(channels)) {
+		return nil, fmt.Errorf("JPEG input buffer is too small")
+	}
+	switch imageData.GetType() {
+	case memory.TypeDevice, memory.TypeDeviceOnly, memory.TypeUnified:
+	default:
+		return nil, fmt.Errorf("native JPEG input must be device or managed memory")
+	}
+	if imageData.GetDeviceID() != encoder.deviceID {
+		return nil, fmt.Errorf("JPEG input belongs to device %d, not device %d", imageData.GetDeviceID(), encoder.deviceID)
 	}
 
 	quality := params.Quality
@@ -307,6 +322,21 @@ func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width
 	if status := C.setEncoderSamplingFactorsWrapper(nativeParams, subsampling); status != C.NVJPEG_STATUS_SUCCESS {
 		return nil, nvjpegError("nvjpegEncoderParamsSetSamplingFactors", status)
 	}
+	var optimized C.int
+	if applyOptions {
+		if params.OptimizedHuffman {
+			optimized = 1
+		}
+	}
+	if status := C.setEncoderHuffmanWrapper(nativeParams, optimized); status != C.NVJPEG_STATUS_SUCCESS {
+		return nil, nvjpegError("nvjpegEncoderParamsSetOptimizedHuffman", status)
+	}
+	if encoder.backend == JpegBackendHardware {
+		restartInterval := C.uint(params.RestartInterval)
+		if status := C.setEncoderRestartIntervalWrapper(nativeParams, restartInterval); status != C.NVJPEG_STATUS_SUCCESS {
+			return nil, nvjpegError("nvjpegEncoderParamsSetRestartInterval", status)
+		}
+	}
 
 	var image C.nvjpegImage_t
 	C.prepareInterleavedImage(&image, (*C.uchar)(imageData.Ptr()), C.uint(width*channels))
@@ -322,25 +352,48 @@ func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width
 		return nil, nvjpegError("nvjpegEncodeImage", status)
 	}
 
-	var length C.size_t
-	if status := C.retrieveBitstreamLengthWrapper(nvjpegHandleFromUintptr(encoder.nativeHandle), nvjpegEncoderStateFromUintptr(encoder.nativeState), &length); status != C.NVJPEG_STATUS_SUCCESS {
+	lengthBuffer, err := memory.AllocWithTypeAndStream(nil, int64(unsafe.Sizeof(C.size_t(0))), memory.TypePinned)
+	if err != nil {
+		return nil, err
+	}
+	encoder.pending = append(encoder.pending, lengthBuffer)
+	length := (*C.size_t)(lengthBuffer.Ptr())
+	if status := C.retrieveBitstreamLengthWrapper(nvjpegHandleFromUintptr(encoder.nativeHandle), nvjpegEncoderStateFromUintptr(encoder.nativeState), length); status != C.NVJPEG_STATUS_SUCCESS {
 		return nil, nvjpegError("nvjpegEncodeRetrieveBitstream(length)", status)
 	}
-	if length == 0 {
+	if err := internal.CudaDefaultStreamSynchronizeOnDevice(encoder.deviceID); err != nil {
+		return nil, err
+	}
+	if *length == 0 {
 		return nil, fmt.Errorf("nvjpegEncodeRetrieveBitstream returned empty output")
 	}
+	if uint64(*length) > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("nvjpegEncodeRetrieveBitstream output is too large")
+	}
 
-	encoded := make([]byte, int(length))
+	bitstream, err := memory.AllocWithTypeAndStream(nil, int64(*length), memory.TypePinned)
+	if err != nil {
+		return nil, err
+	}
+	encoder.pending = append(encoder.pending, bitstream)
 	if status := C.retrieveBitstreamWrapper(
 		nvjpegHandleFromUintptr(encoder.nativeHandle),
 		nvjpegEncoderStateFromUintptr(encoder.nativeState),
-		(*C.uchar)(unsafe.Pointer(&encoded[0])),
-		&length,
+		(*C.uchar)(bitstream.Ptr()),
+		length,
 	); status != C.NVJPEG_STATUS_SUCCESS {
 		return nil, nvjpegError("nvjpegEncodeRetrieveBitstream", status)
 	}
-
-	return encoded[:int(length)], nil
+	if err := internal.CudaDefaultStreamSynchronizeOnDevice(encoder.deviceID); err != nil {
+		return nil, err
+	}
+	if *length == 0 {
+		return nil, fmt.Errorf("nvjpegEncodeRetrieveBitstream returned empty output")
+	}
+	if uint64(*length) > uint64(bitstream.Size()) {
+		return nil, fmt.Errorf("nvjpegEncodeRetrieveBitstream exceeded allocated output size")
+	}
+	return append([]byte(nil), bitstream.Data()[:int(*length)]...), nil
 }
 
 func getNativeJpegImageInfo(jpegData []byte) (int, int, int, error) {

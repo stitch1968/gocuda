@@ -1,12 +1,95 @@
 package libraries
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"testing"
 
 	"github.com/stitch1968/gocuda/memory"
 )
+
+func TestThrustStrictCudaPolicyRejectsHostFallback(t *testing.T) {
+	data, err := memory.Alloc(3 * 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Free()
+	ctx := &ThrustContext{}
+	if err := writeMathFloat32Memory(data, []float32{3, 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Sort(data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict sort error = %v, want native-context requirement", err)
+	}
+	if err := ctx.SortByKey(data, data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict sort-by-key error = %v, want native-context requirement", err)
+	}
+	if err := ctx.Copy(data, data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict copy error = %v, want native-context requirement", err)
+	}
+	if err := ctx.Merge(data, data, data, 3, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict merge error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.SetUnion(data, data, data, 3, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict set-union error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.SetIntersection(data, data, data, 3, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict set-intersection error = %v, want native-context requirement", err)
+	}
+	if err := ctx.Fill(data, 3, 0, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict fill error = %v, want native-context requirement", err)
+	}
+	if err := ctx.Generate(data, 3, "zeros", PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict generate error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.Unique(data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict unique error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.Find(data, 3, 1, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict find error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.Count(data, 3, 1, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict count error = %v, want native-context requirement", err)
+	}
+	if err := ctx.TransformBinary(data, data, data, 3, "add", PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict binary transform error = %v, want native-context requirement", err)
+	}
+	if err := ctx.Transform(data, data, 3, "abs", PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict unary transform error = %v, want native-context requirement", err)
+	}
+	if err := ctx.Scan(data, data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict scan error = %v, want native-context requirement", err)
+	}
+	if err := ctx.ExclusiveScan(data, data, 3, 0, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict exclusive scan error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.Reduce(data, 3, 0, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict reduce error = %v, want native-context requirement", err)
+	}
+	if _, _, err := ctx.MinElement(data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict min-element error = %v, want native-context requirement", err)
+	}
+	if _, _, err := ctx.MaxElement(data, 3, PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict max-element error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.Partition(data, 3, "positive", PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict partition error = %v, want native-context requirement", err)
+	}
+	if _, err := ctx.CopyIf(data, data, 3, "positive", PolicyCudaStrict); !errors.Is(err, errStrictNativeThrustRequired) {
+		t.Fatalf("strict copy-if error = %v, want native-context requirement", err)
+	}
+	got, err := readMathFloat32Memory(data, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []float32{3, 1, 2}) {
+		t.Fatalf("strict fallback mutated data: got %v", got)
+	}
+	if err := strictThrustFallbackError(&ThrustContext{native: true}, PolicyCudaStrict); !errors.Is(err, errThrustUnsupported) {
+		t.Fatalf("native strict fallback error = %v, want unsupported-operation error", err)
+	}
+}
 
 func TestThrustCopyRespectsCount(t *testing.T) {
 	ctx, err := CreateThrustContext()

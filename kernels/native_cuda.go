@@ -20,12 +20,24 @@ static CUresult gocudaModuleFunction(void **function, void *module, const char *
 	return cuModuleGetFunction((CUfunction*)function, (CUmodule)module, name);
 }
 typedef CUresult (CUDAAPI *gocudaParamInfoFn)(CUfunction, size_t, size_t*, size_t*);
+typedef CUresult (CUDAAPI *gocudaParamCountFn)(CUfunction, size_t*);
 static CUresult gocudaFindParamInfo(void **function) {
 #if CUDA_VERSION >= 12000
 	return cuGetProcAddress("cuFuncGetParamInfo", function, CUDA_VERSION, 0, NULL);
 #else
 	return cuGetProcAddress("cuFuncGetParamInfo", function, CUDA_VERSION, 0);
 #endif
+}
+static CUresult gocudaFindParamCount(void **function) {
+#if CUDA_VERSION >= 13020
+	return cuGetProcAddress("cuFuncGetParamCount", function, CUDA_VERSION, 0, NULL);
+#else
+	*function = NULL;
+	return CUDA_SUCCESS;
+#endif
+}
+static CUresult gocudaParamCount(void *query, void *function, size_t *count) {
+	return ((gocudaParamCountFn)query)((CUfunction)function, count);
 }
 static CUresult gocudaParamInfo(void *query, void *function, size_t index, size_t *size) {
 	size_t offset = 0;
@@ -163,11 +175,28 @@ func nativeModuleFunction(module unsafe.Pointer, name string) (unsafe.Pointer, [
 	if query == nil {
 		return nil, nil, fmt.Errorf("CUDA driver does not expose kernel parameter metadata")
 	}
+	var countQuery unsafe.Pointer
+	status = C.gocudaFindParamCount(&countQuery)
+	if err := nativeDriverError("cuGetProcAddress(cuFuncGetParamCount)", status); err != nil {
+		return nil, nil, err
+	}
+	count := 65536
+	if countQuery != nil {
+		var nativeCount C.size_t
+		status = C.gocudaParamCount(countQuery, function, &nativeCount)
+		if err := nativeDriverError("cuFuncGetParamCount", status); err != nil {
+			return nil, nil, err
+		}
+		if nativeCount > 65536 {
+			return nil, nil, fmt.Errorf("kernel has too many parameters")
+		}
+		count = int(nativeCount)
+	}
 	var sizes []int
-	for index := 0; index < 65536; index++ {
+	for index := 0; index < count; index++ {
 		var size C.size_t
 		status = C.gocudaParamInfo(query, function, C.size_t(index), &size)
-		if status == C.CUDA_ERROR_INVALID_VALUE {
+		if countQuery == nil && status == C.CUDA_ERROR_INVALID_VALUE {
 			return function, sizes, nil
 		}
 		if err := nativeDriverError("cuFuncGetParamInfo", status); err != nil {
@@ -177,6 +206,9 @@ func nativeModuleFunction(module unsafe.Pointer, name string) (unsafe.Pointer, [
 			return nil, nil, fmt.Errorf("kernel parameter size exceeds supported range")
 		}
 		sizes = append(sizes, int(size))
+	}
+	if countQuery != nil {
+		return function, sizes, nil
 	}
 	return nil, nil, fmt.Errorf("kernel has too many parameters")
 }

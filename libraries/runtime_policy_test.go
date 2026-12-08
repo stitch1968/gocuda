@@ -19,6 +19,9 @@ func TestLibraryReadinessMatrixDoesNotClaimUnverifiedProductionReadiness(t *test
 		if entry.ProductionReady || entry.BlockingReason == "" {
 			t.Fatalf("library %q must have an explicit readiness blocker", entry.Name)
 		}
+		if entry.Name == "nvJPEG2000" && entry.Mode != ImplementationModeExternalTool {
+			t.Fatalf("nvJPEG2000 fallback mode = %q, want external-tool", entry.Mode)
+		}
 	}
 	for _, name := range []string{"AmgX", "CUDA Math API", "cuDNN", "cuDSS", "cuFFT", "cuRAND", "cuSOLVER", "cuSPARSE", "cuTENSOR", "CUTLASS", "nvJPEG", "nvJPEG2000", "Thrust"} {
 		if !names[name] {
@@ -53,6 +56,26 @@ func TestProductionReadinessReportsExperimentalHelpers(t *testing.T) {
 		}
 	}
 	t.Fatal("expected experimental helpers to be reported")
+}
+
+func TestLibraryOperationBackendsReturnsCopy(t *testing.T) {
+	entries := LibraryOperationBackends()
+	if len(entries) == 0 {
+		t.Fatal("operation backend inventory is empty")
+	}
+	found := false
+	for _, entry := range entries {
+		if entry.Library == "cuDSS" && entry.NativeOnly {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing strict-native cuDSS operation inventory")
+	}
+	entries[0].Library = "modified"
+	if LibraryOperationBackends()[0].Library == "modified" {
+		t.Fatal("operation backend inventory must return a copy")
+	}
 }
 
 func TestExperimentalHelpersEnabledParsing(t *testing.T) {

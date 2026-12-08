@@ -40,7 +40,7 @@ function Resolve-GlobRoots {
             continue
         }
 
-        foreach ($match in @(Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue)) {
+        foreach ($match in @(Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1)) {
             $roots.Add($match.FullName)
         }
     }
@@ -73,11 +73,20 @@ function Find-Match {
 }
 
 $cudaPath = if ($env:CUDA_PATH) { $env:CUDA_PATH } else { 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1' }
+$cudaMajorSelector = '*'
+$cudaHeader = Join-Path (Join-Path $cudaPath 'include') 'cuda.h'
+if (Test-Path -LiteralPath $cudaHeader -PathType Leaf) {
+    $versionLine = Select-String -Path $cudaHeader -Pattern '^\s*#define\s+CUDA_VERSION\s+(\d+)' | Select-Object -First 1
+    if ($null -ne $versionLine) {
+        $cudaVersion = [int]$versionLine.Matches[0].Groups[1].Value
+        $cudaMajorSelector = '{0}*' -f [int][math]::Floor($cudaVersion / 1000)
+    }
+}
 $defaultIncludeRoots = @(
     (Join-Path $cudaPath 'include'),
     'D:\NVIDIA\include'
 ) + @(Resolve-GlobRoots -Patterns @(
-    'C:\Program Files\NVIDIA\CUDNN\*\include\*',
+    "C:\Program Files\NVIDIA\CUDNN\*\include\$cudaMajorSelector",
     'C:\Program Files\NVIDIA nvJPEG2K\*\include',
     'C:\Program Files\NVIDIA cuDSS\*\include',
     'C:\Program Files\NVIDIA cuTensor\*\include',
@@ -90,11 +99,11 @@ $defaultBinRoots = @(
     (Join-Path $cudaPath 'bin\x64'),
     'D:\NVIDIA\bin'
 ) + @(Resolve-GlobRoots -Patterns @(
-    'C:\Program Files\NVIDIA\CUDNN\*\bin\*\x64',
-    'C:\Program Files\NVIDIA nvJPEG2K\*\bin\*',
-    'C:\Program Files\NVIDIA cuDSS\*\bin\*',
-    'C:\Program Files\NVIDIA cuTensor\*\bin\*',
-    'C:\Program Files\NVIDIA cuTENSOR\*\bin\*'
+    "C:\Program Files\NVIDIA\CUDNN\*\bin\$cudaMajorSelector\x64",
+    "C:\Program Files\NVIDIA nvJPEG2K\*\bin\$cudaMajorSelector",
+    "C:\Program Files\NVIDIA cuDSS\*\bin\$cudaMajorSelector",
+    "C:\Program Files\NVIDIA cuTensor\*\bin\$cudaMajorSelector",
+    "C:\Program Files\NVIDIA cuTENSOR\*\bin\$cudaMajorSelector"
 ))
 $binRoots = Resolve-SearchRoots -Candidates $defaultBinRoots -ExtraEnvVar 'GOCUDA_EXTRA_BIN_DIRS'
 
@@ -103,11 +112,11 @@ $defaultLibRoots = @(
     (Join-Path $cudaPath 'lib64'),
     'D:\NVIDIA\lib\x64'
 ) + @(Resolve-GlobRoots -Patterns @(
-    'C:\Program Files\NVIDIA\CUDNN\*\lib\*\x64',
-    'C:\Program Files\NVIDIA nvJPEG2K\*\lib\*',
-    'C:\Program Files\NVIDIA cuDSS\*\lib\*',
-    'C:\Program Files\NVIDIA cuTensor\*\lib\*',
-    'C:\Program Files\NVIDIA cuTENSOR\*\lib\*'
+    "C:\Program Files\NVIDIA\CUDNN\*\lib\$cudaMajorSelector\x64",
+    "C:\Program Files\NVIDIA nvJPEG2K\*\lib\$cudaMajorSelector",
+    "C:\Program Files\NVIDIA cuDSS\*\lib\$cudaMajorSelector",
+    "C:\Program Files\NVIDIA cuTensor\*\lib\$cudaMajorSelector",
+    "C:\Program Files\NVIDIA cuTENSOR\*\lib\$cudaMajorSelector"
 ))
 $libRoots = Resolve-SearchRoots -Candidates $defaultLibRoots -ExtraEnvVar 'GOCUDA_EXTRA_LIB_DIRS'
 
@@ -121,19 +130,19 @@ $checks = @(
     @{ Name = 'cuTENSOR header'; Required = $false; Type = 'header'; Patterns = @('cutensor.h') },
     @{ Name = 'cuDSS header'; Required = $false; Type = 'header'; Patterns = @('cudss.h') },
     @{ Name = 'CUDA driver DLL'; Required = $true; Type = 'dll'; Patterns = @('nvcuda.dll') },
-    @{ Name = 'cuBLAS DLL'; Required = $false; Type = 'dll'; Patterns = @('cublas*.dll') },
-    @{ Name = 'nvJPEG DLL'; Required = $false; Type = 'dll'; Patterns = @('nvjpeg*.dll') },
-    @{ Name = 'cuDNN DLL'; Required = $false; Type = 'dll'; Patterns = @('cudnn*.dll') },
+    @{ Name = 'cuBLAS DLL'; Required = $false; Type = 'dll'; Patterns = @('cublas64_*.dll', 'cublas.dll') },
+    @{ Name = 'nvJPEG DLL'; Required = $false; Type = 'dll'; Patterns = @('nvjpeg64_*.dll', 'nvjpeg.dll') },
+    @{ Name = 'cuDNN DLL'; Required = $false; Type = 'dll'; Patterns = @('cudnn64_*.dll', 'cudnn.dll') },
     @{ Name = 'nvJPEG2000 DLL'; Required = $false; Type = 'dll'; Patterns = @('nvjpeg2k*.dll') },
     @{ Name = 'cuTENSOR DLL'; Required = $false; Type = 'dll'; Patterns = @('cutensor*.dll') },
-    @{ Name = 'cuDSS DLL'; Required = $false; Type = 'dll'; Patterns = @('cudss*.dll') },
+    @{ Name = 'cuDSS DLL'; Required = $false; Type = 'dll'; Patterns = @('cudss64_*.dll', 'cudss.dll') },
     @{ Name = 'cuBLAS import lib'; Required = $true; Type = 'lib'; Patterns = @('cublas.lib') },
     @{ Name = 'CUDA runtime import lib'; Required = $true; Type = 'lib'; Patterns = @('cudart.lib') },
     @{ Name = 'nvJPEG import lib'; Required = $false; Type = 'lib'; Patterns = @('nvjpeg.lib') },
-    @{ Name = 'cuDNN import lib'; Required = $false; Type = 'lib'; Patterns = @('cudnn*.lib') },
+    @{ Name = 'cuDNN import lib'; Required = $false; Type = 'lib'; Patterns = @('cudnn.lib', 'cudnn64_*.lib') },
     @{ Name = 'nvJPEG2000 import lib'; Required = $false; Type = 'lib'; Patterns = @('nvjpeg2k*.lib') },
     @{ Name = 'cuTENSOR import lib'; Required = $false; Type = 'lib'; Patterns = @('cutensor*.lib') },
-    @{ Name = 'cuDSS import lib'; Required = $false; Type = 'lib'; Patterns = @('cudss*.lib') }
+    @{ Name = 'cuDSS import lib'; Required = $false; Type = 'lib'; Patterns = @('cudss.lib', 'cudss64_*.lib') }
 )
 
 $results = foreach ($check in $checks) {
@@ -191,11 +200,12 @@ $driverMatch = $results | Where-Object { $_.Name -eq 'CUDA driver DLL' } | Selec
 if ($driverMatch -and $driverMatch.Path) {
     $helperArgs += ('"{0}"' -f $driverMatch.Path)
 }
+$cudnnMatch = $results | Where-Object { $_.Name -eq 'cuDNN DLL' } | Select-Object -First 1
 
 Write-Host ''
 if ($missingRequired.Count -eq 0 -and $missingOptional.Count -eq 0) {
     Write-Host 'Environment status: ready for Windows native validation.'
-    if ($helperArgs.Count -ge 2) {
+    if ($cudnnMatch.Found) {
         Write-Host ("Suggested next step: regenerate MinGW import libs with: setup_windows_cuda_import_libs.bat {0}" -f ($helperArgs -join ' '))
     }
     Write-Host 'Or auto-detect available DLLs with: powershell -ExecutionPolicy Bypass -File setup_windows_cuda_import_libs_auto.ps1'
@@ -203,7 +213,7 @@ if ($missingRequired.Count -eq 0 -and $missingOptional.Count -eq 0) {
     Write-Host 'Suggested next steps:'
     Write-Host '  1. Install the missing optional vendor SDKs whose headers are absent.'
     Write-Host '  2. Re-run this script after installation.'
-    if ($helperArgs.Count -ge 2) {
+    if ($cudnnMatch.Found -and ($results | Where-Object { $_.Name -eq 'CUDA runtime DLL' -and $_.Found })) {
         Write-Host ("  3. Regenerate MinGW import libs with: setup_windows_cuda_import_libs.bat {0}" -f ($helperArgs -join ' '))
     }
     Write-Host '  4. Or auto-detect available DLLs with: powershell -ExecutionPolicy Bypass -File setup_windows_cuda_import_libs_auto.ps1'

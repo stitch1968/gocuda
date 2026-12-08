@@ -12,7 +12,6 @@ package libraries
 #define nvjpeg2kProgOrder nvjpeg2kProgOrder_t
 #define nvjpeg2kQualityType nvjpeg2kQualityType_t
 #include <nvjpeg2k.h>
-#include <stdlib.h>
 #include <string.h>
 
 static nvjpeg2kStatus_t createNVJPEG2KHandleWrapper(nvjpeg2kHandle_t* handle) {
@@ -138,7 +137,9 @@ static cudaError_t syncDefaultStreamWrapper() {
 import "C"
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/stitch1968/gocuda/memory"
@@ -287,10 +288,23 @@ func decodeNativeJpeg2000(decoder *Jpeg2000DecoderState, j2kData []byte, params 
 		return nil, 0, 0, errNVJPEG2000Unsupported
 	}
 
+	allocPinned := func(size int64) (*memory.Memory, error) {
+		buffer, err := memory.AllocWithTypeAndStream(nil, size, memory.TypePinned)
+		if err != nil {
+			return nil, err
+		}
+		decoder.pending = append(decoder.pending, buffer)
+		return buffer, nil
+	}
+	bitstream, err := allocPinned(int64(len(j2kData)))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("allocate nvjpeg2k bitstream: %w", err)
+	}
+	copy(bitstream.Data(), j2kData)
 	stream := nvjpeg2kStreamFromUintptr(decoder.nativeStream)
 	if status := C.parseStreamWrapper(
 		nvjpeg2kHandleFromUintptr(decoder.nativeHandle),
-		(*C.uchar)(unsafe.Pointer(&j2kData[0])),
+		(*C.uchar)(bitstream.Ptr()),
 		C.size_t(len(j2kData)),
 		stream,
 	); status != C.NVJPEG2K_STATUS_SUCCESS {
@@ -309,29 +323,52 @@ func decodeNativeJpeg2000(decoder *Jpeg2000DecoderState, j2kData []byte, params 
 	if err != nil {
 		return nil, 0, 0, err
 	}
+	for index := C.uint(1); index < info.num_components; index++ {
+		var component C.nvjpeg2kImageComponentInfo_t
+		if status := C.getComponentInfoWrapper(stream, &component, index); status != C.NVJPEG2K_STATUS_SUCCESS {
+			return nil, 0, 0, nvjpeg2000Error("nvjpeg2kStreamGetImageComponentInfo", status)
+		}
+		if component.precision != 8 || component.sgn != 0 {
+			return nil, 0, 0, errNVJPEG2000Unsupported
+		}
+	}
 
-	width := int(info.image_width)
-	height := int(info.image_height)
-	pitch := width * channels
-	output, err := memory.Alloc(int64(pitch * height))
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(info.image_width) > maxInt || uint64(info.image_height) > maxInt {
+		return nil, 0, 0, fmt.Errorf("JPEG2000 image dimensions exceed supported integer range")
+	}
+	imageWidth := int(info.image_width)
+	imageHeight := int(info.image_height)
+	startX, startY, endX, endY := 0, 0, imageWidth, imageHeight
+	if params.CropWidth > 0 && params.CropHeight > 0 {
+		if params.CropX < 0 || params.CropY < 0 || params.CropX >= imageWidth || params.CropY >= imageHeight ||
+			params.CropWidth > imageWidth-params.CropX || params.CropHeight > imageHeight-params.CropY {
+			return nil, 0, 0, fmt.Errorf("JPEG2000 crop is outside image bounds")
+		}
+		startX, startY = params.CropX, params.CropY
+		endX, endY = startX+params.CropWidth, startY+params.CropHeight
+	}
+	width := endX - startX
+	height := endY - startY
+	pitch, outputSize, err := jpeg2000OutputSize(uint64(width), uint64(height), uint64(channels))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	output, err := memory.Alloc(outputSize)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("failed to allocate output memory: %v", err)
 	}
+	decoder.pending = append(decoder.pending, output)
 
-	pixelData := C.malloc(C.size_t(info.num_components) * C.size_t(unsafe.Sizeof(uintptr(0))))
-	pitches := C.malloc(C.size_t(info.num_components) * C.size_t(unsafe.Sizeof(C.size_t(0))))
-	if pixelData == nil || pitches == nil {
-		if pixelData != nil {
-			C.free(pixelData)
-		}
-		if pitches != nil {
-			C.free(pitches)
-		}
-		_ = output.Free()
-		return nil, 0, 0, fmt.Errorf("failed to allocate nvjpeg2k image descriptors")
+	pixelBuffer, err := allocPinned(int64(info.num_components) * int64(unsafe.Sizeof(uintptr(0))))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("allocate nvjpeg2k pixel descriptors: %w", err)
 	}
-	defer C.free(pixelData)
-	defer C.free(pitches)
+	pitchBuffer, err := allocPinned(int64(info.num_components) * int64(unsafe.Sizeof(C.size_t(0))))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("allocate nvjpeg2k pitch descriptors: %w", err)
+	}
+	pixelData, pitches := pixelBuffer.Ptr(), pitchBuffer.Ptr()
 
 	pixelArray := (*[1 << 20]unsafe.Pointer)(pixelData)[:int(info.num_components):int(info.num_components)]
 	pitchArray := (*[1 << 20]C.size_t)(pitches)[:int(info.num_components):int(info.num_components)]
@@ -344,41 +381,34 @@ func decodeNativeJpeg2000(decoder *Jpeg2000DecoderState, j2kData []byte, params 
 
 	decodeParams := nvjpeg2kDecodeParamsFromUintptr(decoder.nativeParams)
 	if status := C.setDecodeOutputFormatWrapper(decodeParams, C.NVJPEG2K_FORMAT_INTERLEAVED); status != C.NVJPEG2K_STATUS_SUCCESS {
-		_ = output.Free()
 		return nil, 0, 0, nvjpeg2000Error("nvjpeg2kDecodeParamsSetOutputFormat", status)
 	}
 	if status := C.setDecodeRGBOutputWrapper(decodeParams, C.int(enableRGB)); status != C.NVJPEG2K_STATUS_SUCCESS {
-		_ = output.Free()
 		return nil, 0, 0, nvjpeg2000Error("nvjpeg2kDecodeParamsSetRGBOutput", status)
 	}
-	if params.CropWidth > 0 && params.CropHeight > 0 {
-		if status := C.setDecodeAreaWrapper(
-			decodeParams,
-			C.uint(params.CropX),
-			C.uint(params.CropX+params.CropWidth),
-			C.uint(params.CropY),
-			C.uint(params.CropY+params.CropHeight),
-		); status != C.NVJPEG2K_STATUS_SUCCESS {
-			_ = output.Free()
-			return nil, 0, 0, nvjpeg2000Error("nvjpeg2kDecodeParamsSetDecodeArea", status)
-		}
+	if status := C.setDecodeAreaWrapper(
+		decodeParams, C.uint(startX), C.uint(endX), C.uint(startY), C.uint(endY),
+	); status != C.NVJPEG2K_STATUS_SUCCESS {
+		return nil, 0, 0, nvjpeg2000Error("nvjpeg2kDecodeParamsSetDecodeArea", status)
 	}
 
-	var image C.nvjpeg2kImage_t
-	C.initImageWrapper(&image, (*unsafe.Pointer)(pixelData), (*C.size_t)(pitches), C.NVJPEG2K_UINT8, C.uint(info.num_components))
+	imageBuffer, err := allocPinned(int64(C.sizeof_nvjpeg2kImage_t))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("allocate nvjpeg2k image descriptor: %w", err)
+	}
+	image := (*C.nvjpeg2kImage_t)(imageBuffer.Ptr())
+	C.initImageWrapper(image, (*unsafe.Pointer)(pixelData), (*C.size_t)(pitches), C.NVJPEG2K_UINT8, C.uint(info.num_components))
 	if status := C.decodeImageWrapper(
 		nvjpeg2kHandleFromUintptr(decoder.nativeHandle),
 		nvjpeg2kDecodeStateFromUintptr(decoder.nativeState),
 		stream,
 		decodeParams,
-		&image,
+		image,
 		(C.cudaStream_t)(nil),
 	); status != C.NVJPEG2K_STATUS_SUCCESS {
-		_ = output.Free()
 		return nil, 0, 0, nvjpeg2000Error("nvjpeg2kDecodeImage", status)
 	}
 	if status := C.syncDefaultStreamWrapper(); status != C.cudaSuccess {
-		_ = output.Free()
 		return nil, 0, 0, fmt.Errorf("cudaStreamSynchronize failed with status %d", int(status))
 	}
 
@@ -401,20 +431,42 @@ func encodeNativeJpeg2000(encoder *Jpeg2000EncoderState, imageData *memory.Memor
 	if err != nil {
 		return nil, err
 	}
-
-	pixelData := C.malloc(C.size_t(components) * C.size_t(unsafe.Sizeof(uintptr(0))))
-	pitches := C.malloc(C.size_t(components) * C.size_t(unsafe.Sizeof(C.size_t(0))))
-	if pixelData == nil || pitches == nil {
-		if pixelData != nil {
-			C.free(pixelData)
-		}
-		if pitches != nil {
-			C.free(pitches)
-		}
-		return nil, fmt.Errorf("failed to allocate nvjpeg2k encode descriptors")
+	if uint64(width) > math.MaxUint32 || uint64(height) > math.MaxUint32 ||
+		uint64(width)*uint64(height) > uint64(math.MaxInt64)/uint64(components) {
+		return nil, fmt.Errorf("JPEG2000 dimensions exceed supported input size")
 	}
-	defer C.free(pixelData)
-	defer C.free(pitches)
+	if imageData.Size() < int64(uint64(width)*uint64(height)*uint64(components)) {
+		return nil, fmt.Errorf("JPEG2000 input buffer is too small")
+	}
+	switch imageData.GetType() {
+	case memory.TypeDevice, memory.TypeDeviceOnly, memory.TypeUnified:
+	default:
+		return nil, fmt.Errorf("native JPEG2000 input must be device or managed memory")
+	}
+	if imageData.Ptr() == nil {
+		return nil, fmt.Errorf("JPEG2000 input memory is unavailable")
+	}
+	if imageData.GetDeviceID() != encoder.deviceID {
+		return nil, fmt.Errorf("JPEG2000 input belongs to device %d, not device %d", imageData.GetDeviceID(), encoder.deviceID)
+	}
+
+	allocPinned := func(size int64) (*memory.Memory, error) {
+		buffer, err := memory.AllocWithTypeAndStream(nil, size, memory.TypePinned)
+		if err != nil {
+			return nil, err
+		}
+		encoder.pending = append(encoder.pending, buffer)
+		return buffer, nil
+	}
+	pixelBuffer, err := allocPinned(int64(components) * int64(unsafe.Sizeof(uintptr(0))))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k pixel descriptors: %w", err)
+	}
+	pitchBuffer, err := allocPinned(int64(components) * int64(unsafe.Sizeof(C.size_t(0))))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k pitch descriptors: %w", err)
+	}
+	pixelData, pitches := pixelBuffer.Ptr(), pitchBuffer.Ptr()
 
 	pixelArray := (*[1 << 20]unsafe.Pointer)(pixelData)[:components:components]
 	pitchArray := (*[1 << 20]C.size_t)(pitches)[:components:components]
@@ -425,11 +477,12 @@ func encodeNativeJpeg2000(encoder *Jpeg2000EncoderState, imageData *memory.Memor
 		pitchArray[index] = 0
 	}
 
-	componentInfoMem := C.malloc(C.size_t(components) * C.size_t(C.sizeof_nvjpeg2kImageComponentInfo_t))
-	if componentInfoMem == nil {
-		return nil, fmt.Errorf("failed to allocate nvjpeg2k component info")
+	componentBuffer, err := allocPinned(int64(components) * int64(C.sizeof_nvjpeg2kImageComponentInfo_t))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k component info: %w", err)
 	}
-	defer C.free(componentInfoMem)
+	clear(componentBuffer.Data())
+	componentInfoMem := componentBuffer.Ptr()
 
 	componentInfo := (*[1 << 20]C.nvjpeg2kImageComponentInfo_t)(componentInfoMem)[:components:components]
 	for index := range componentInfo {
@@ -442,7 +495,12 @@ func encodeNativeJpeg2000(encoder *Jpeg2000EncoderState, imageData *memory.Memor
 	resolutionCount := nativeJpeg2000ResolutionCount(width, height, params.NumLevels)
 	codeblockSize := nativeJpeg2000CodeblockSize(params.CodeblockWidth)
 
-	var config C.nvjpeg2kEncodeConfig_t
+	configBuffer, err := allocPinned(int64(C.sizeof_nvjpeg2kEncodeConfig_t))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k encode config: %w", err)
+	}
+	clear(configBuffer.Data())
+	config := (*C.nvjpeg2kEncodeConfig_t)(configBuffer.Ptr())
 	config.stream_type = streamType
 	config.color_space = colorSpace
 	config.rsiz = 0
@@ -470,7 +528,7 @@ func encodeNativeJpeg2000(encoder *Jpeg2000EncoderState, imageData *memory.Memor
 	config.num_precincts_init = 0
 
 	encodeParams := nvjpeg2kEncodeParamsFromUintptr(encoder.nativeParams)
-	if status := C.setEncodeConfigWrapper(encodeParams, &config); status != C.NVJPEG2K_STATUS_SUCCESS {
+	if status := C.setEncodeConfigWrapper(encodeParams, config); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kEncodeParamsSetEncodeConfig", status)
 	}
 	if status := C.setEncodeInputFormatWrapper(encodeParams, C.NVJPEG2K_FORMAT_INTERLEAVED); status != C.NVJPEG2K_STATUS_SUCCESS {
@@ -483,32 +541,49 @@ func encodeNativeJpeg2000(encoder *Jpeg2000EncoderState, imageData *memory.Memor
 		}
 	}
 
-	var image C.nvjpeg2kImage_t
-	C.initImageWrapper(&image, (*unsafe.Pointer)(pixelData), (*C.size_t)(pitches), C.NVJPEG2K_UINT8, C.uint(components))
+	imageBuffer, err := allocPinned(int64(C.sizeof_nvjpeg2kImage_t))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k image descriptor: %w", err)
+	}
+	image := (*C.nvjpeg2kImage_t)(imageBuffer.Ptr())
+	C.initImageWrapper(image, (*unsafe.Pointer)(pixelData), (*C.size_t)(pitches), C.NVJPEG2K_UINT8, C.uint(components))
 	if status := C.encodeJpeg2000ImageWrapper(
 		nvjpeg2kEncoderFromUintptr(encoder.nativeHandle),
 		nvjpeg2kEncodeStateFromUintptr(encoder.nativeState),
 		encodeParams,
-		&image,
+		image,
 		(C.cudaStream_t)(nil),
 	); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kEncode", status)
 	}
 
-	var length C.size_t
-	if status := C.retrieveJpeg2000BitstreamWrapper(nvjpeg2kEncoderFromUintptr(encoder.nativeHandle), nvjpeg2kEncodeStateFromUintptr(encoder.nativeState), nil, &length, (C.cudaStream_t)(nil)); status != C.NVJPEG2K_STATUS_SUCCESS {
+	lengthBuffer, err := allocPinned(int64(unsafe.Sizeof(C.size_t(0))))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k bitstream length: %w", err)
+	}
+	length := (*C.size_t)(lengthBuffer.Ptr())
+	*length = 0
+	if status := C.retrieveJpeg2000BitstreamWrapper(nvjpeg2kEncoderFromUintptr(encoder.nativeHandle), nvjpeg2kEncodeStateFromUintptr(encoder.nativeState), nil, length, (C.cudaStream_t)(nil)); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kEncodeRetrieveBitstream(length)", status)
 	}
-	if length == 0 {
+	if status := C.syncDefaultStreamWrapper(); status != C.cudaSuccess {
+		return nil, fmt.Errorf("cudaStreamSynchronize failed with status %d", int(status))
+	}
+	if *length == 0 {
 		return nil, fmt.Errorf("nvjpeg2kEncodeRetrieveBitstream returned empty output")
 	}
-
-	encoded := make([]byte, int(length))
+	if uint64(*length) > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("nvjpeg2kEncodeRetrieveBitstream output is too large")
+	}
+	bitstream, err := allocPinned(int64(*length))
+	if err != nil {
+		return nil, fmt.Errorf("allocate nvjpeg2k bitstream: %w", err)
+	}
 	if status := C.retrieveJpeg2000BitstreamWrapper(
 		nvjpeg2kEncoderFromUintptr(encoder.nativeHandle),
 		nvjpeg2kEncodeStateFromUintptr(encoder.nativeState),
-		(*C.uchar)(unsafe.Pointer(&encoded[0])),
-		&length,
+		(*C.uchar)(bitstream.Ptr()),
+		length,
 		(C.cudaStream_t)(nil),
 	); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kEncodeRetrieveBitstream", status)
@@ -517,10 +592,13 @@ func encodeNativeJpeg2000(encoder *Jpeg2000EncoderState, imageData *memory.Memor
 		return nil, fmt.Errorf("cudaStreamSynchronize failed with status %d", int(status))
 	}
 
-	return encoded[:int(length)], nil
+	if *length == 0 || uint64(*length) > uint64(bitstream.Size()) {
+		return nil, fmt.Errorf("nvjpeg2kEncodeRetrieveBitstream returned an invalid output size")
+	}
+	return append([]byte(nil), bitstream.Data()[:int(*length)]...), nil
 }
 
-func getNativeJpeg2000ImageInfo(j2kData []byte) (*Jpeg2000ImageInfo, error) {
+func getNativeJpeg2000ImageInfo(j2kData []byte) (result *Jpeg2000ImageInfo, err error) {
 	if len(j2kData) == 0 {
 		return nil, fmt.Errorf("empty JPEG2000 data")
 	}
@@ -529,13 +607,23 @@ func getNativeJpeg2000ImageInfo(j2kData []byte) (*Jpeg2000ImageInfo, error) {
 	if status := C.createNVJPEG2KHandleWrapper(&handle); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kCreateSimple", status)
 	}
-	defer C.destroyNVJPEG2KHandleWrapper(handle)
+	defer func() {
+		if status := C.destroyNVJPEG2KHandleWrapper(handle); status != C.NVJPEG2K_STATUS_SUCCESS {
+			result = nil
+			err = errors.Join(err, nvjpeg2000Error("nvjpeg2kDestroy", status))
+		}
+	}()
 
 	var stream C.nvjpeg2kStream_t
 	if status := C.createStreamWrapper(&stream); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kStreamCreate", status)
 	}
-	defer C.destroyStreamWrapper(stream)
+	defer func() {
+		if status := C.destroyStreamWrapper(stream); status != C.NVJPEG2K_STATUS_SUCCESS {
+			result = nil
+			err = errors.Join(err, nvjpeg2000Error("nvjpeg2kStreamDestroy", status))
+		}
+	}()
 
 	if status := C.parseStreamWrapper(handle, (*C.uchar)(unsafe.Pointer(&j2kData[0])), C.size_t(len(j2kData)), stream); status != C.NVJPEG2K_STATUS_SUCCESS {
 		return nil, nvjpeg2000Error("nvjpeg2kStreamParse", status)
@@ -545,13 +633,17 @@ func getNativeJpeg2000ImageInfo(j2kData []byte) (*Jpeg2000ImageInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	header, err := jpeg2000MainHeader(j2kData)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Jpeg2000ImageInfo{
 		Width:      int(info.image_width),
 		Height:     int(info.image_height),
 		Components: int(info.num_components),
 		BitDepth:   int(componentInfo.precision),
-		NumLayers:  1,
+		NumLayers:  header.layers,
 		NumLevels:  numLevels,
 		Codec:      codecFromBytes(j2kData),
 	}, nil

@@ -19,11 +19,23 @@ func executeNativeTensorContraction(handle *CuTensorHandle, desc *ContractionDes
 	return errCuTensorUnsupported
 }
 
+func executeNativeTensorContractionAsync(handle *CuTensorHandle, stream *streams.NativeStream, desc *ContractionDescriptor, tensorA, tensorB, tensorC *memory.Memory) error {
+	return errCuTensorUnsupported
+}
+
 func executeNativeTensorElementwise(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descB *CuTensorDescriptor, tensorB *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha, beta, gamma float64, multiply bool) error {
 	return errCuTensorUnsupported
 }
 
+func executeNativeTensorElementwiseAsync(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descB *CuTensorDescriptor, tensorB *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha, beta, gamma float64, multiply bool) error {
+	return errCuTensorUnsupported
+}
+
 func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, reductionOp TensorReduction, alpha, beta float64) error {
+	return errCuTensorUnsupported
+}
+
+func executeNativeTensorReduceAsync(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, reductionOp TensorReduction, alpha, beta float64) error {
 	return errCuTensorUnsupported
 }
 
@@ -40,6 +52,10 @@ func createNativeContractionPlan(handle *CuTensorHandle, descA *CuTensorDescript
 }
 
 func executeNativeContractionPlan(handle *CuTensorHandle, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory) error {
+	return errCuTensorUnsupported
+}
+
+func executeNativeContractionPlanAsync(handle *CuTensorHandle, stream *streams.NativeStream, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory) error {
 	return errCuTensorUnsupported
 }
 

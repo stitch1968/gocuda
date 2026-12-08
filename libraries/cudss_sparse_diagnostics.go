@@ -49,6 +49,81 @@ func newDSSSparseDiagnostics(matrix *DSSMatrix, offsets, columns []int32) (*dssS
 	return snapshot, nil
 }
 
+func (snapshot *dssSparseDiagnostics) determinant(n int) (float64, error) {
+	if n <= 0 || len(snapshot.offsets) != n+1 || snapshot.offsets[0] != 0 ||
+		snapshot.offsets[n] != len(snapshot.columns) || len(snapshot.columns) != len(snapshot.values) {
+		return 0, fmt.Errorf("invalid cuDSS sparse determinant dimensions")
+	}
+	rows := make([]map[int]float64, n)
+	for row := range n {
+		start, end := snapshot.offsets[row], snapshot.offsets[row+1]
+		if start < 0 || end < start || end > len(snapshot.columns) {
+			return 0, fmt.Errorf("invalid cuDSS sparse determinant row offsets")
+		}
+		for i := start; i < end; i++ {
+			col := snapshot.columns[i]
+			if col < 0 || col >= n {
+				return 0, fmt.Errorf("invalid cuDSS sparse determinant column index")
+			}
+			if snapshot.values[i] != 0 {
+				if rows[row] == nil {
+					rows[row] = make(map[int]float64)
+				}
+				rows[row][col] = snapshot.values[i]
+			}
+		}
+	}
+
+	sign := 1.0
+	for pivot := range n {
+		maxRow := pivot
+		maxValue := math.Abs(rows[pivot][pivot])
+		for row := pivot + 1; row < n; row++ {
+			if candidate := math.Abs(rows[row][pivot]); candidate > maxValue {
+				maxValue = candidate
+				maxRow = row
+			}
+		}
+		if maxValue == 0 {
+			return 0, nil
+		}
+		if maxRow != pivot {
+			rows[pivot], rows[maxRow] = rows[maxRow], rows[pivot]
+			sign = -sign
+		}
+
+		pivotValue := rows[pivot][pivot]
+		for row := pivot + 1; row < n; row++ {
+			rowPivot := rows[row][pivot]
+			if rowPivot == 0 {
+				continue
+			}
+			factor := rowPivot / pivotValue
+			for col, value := range rows[pivot] {
+				if col < pivot {
+					continue
+				}
+				updated := rows[row][col] - factor*value
+				if updated == 0 {
+					delete(rows[row], col)
+				} else {
+					if rows[row] == nil {
+						rows[row] = make(map[int]float64)
+					}
+					rows[row][col] = updated
+				}
+			}
+			delete(rows[row], pivot)
+		}
+	}
+
+	result := sign
+	for i := range n {
+		result *= rows[i][i]
+	}
+	return result, nil
+}
+
 func (handle *DSSHandle) solutionDiagnostics(x, b []float64) (*DSSSolutionInfo, error) {
 	if handle.sparseDiagnostics == nil {
 		return dssSolutionDiagnostics(handle.dense, handle.n, x, b, handle.det)

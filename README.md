@@ -87,7 +87,10 @@ go run ./cmd/gocuda-verify-production
 ```
 
 For native-library smoke validation on a CUDA-capable machine (cuFFT, cuRAND,
-cuSPARSE, cuTENSOR/cuBLAS reductions, and native GPU addition):
+cuSPARSE, cuSOLVER, cuBLAS GEMM, cuDNN, cuDSS float32/float64 async solves,
+cuTENSOR/cuBLAS reductions and contraction, nvJPEG and nvJPEG2000 decode/encode, and native GPU
+arithmetic, fill, sequence, sum, extrema, scan, matching, sort, selection and
+sorted uint32 multiset operations):
 
 ```bash
 go run -tags cuda ./cmd/gocuda-native-smoke
@@ -125,7 +128,8 @@ go build ./...
 - Run `powershell -ExecutionPolicy Bypass -File verify_windows_cuda_native_env.ps1` to see which required and optional native backlog headers, DLLs, and import libraries are installed before attempting `go test -tags cuda ./...`
 - Follow [docs/WINDOWS_NATIVE_SDK_SETUP.md](docs/WINDOWS_NATIVE_SDK_SETUP.md) for the concrete Windows SDK installation checklist keyed to the files this machine is still missing
 - Native cuDNN, Thrust context/copy/fill/generate, nvJPEG, nvJPEG2000, CUTLASS GEMM/Rank2k/Trmm, cuDSS, AmgX, and cuTENSOR execution are wired for CUDA-tagged builds; Windows requires generated `lib_mingw\libcudnn.a`, `lib_mingw\libnvjpeg.a`, `lib_mingw\libnvjpeg2k.a`, `lib_mingw\libcublas.a`, `lib_mingw\libcudss.a`, `lib_mingw\libamgxsh.a`, and `lib_mingw\libcutensor.a` before those native paths can link
-- The separate `CreateNativeThrustContextOnDevice` API provides native-only float32 addition, sum, scans, count/find, equality selection/partition and baseline sort, plus uint32 set intersection/difference, using GoCUDA kernels; legacy Thrust-style algorithms remain host-backed. See [runtime boundaries](docs/LIBRARY_RUNTIME_BOUNDARIES.md) for limitations.
+- The separate `CreateNativeThrustContextOnDevice` API provides native-only float32 arithmetic, fill, sequence, reductions, scans, count/find, equality selection/partition and baseline sort, plus uint32 set operations, using GoCUDA kernels; legacy Thrust-style algorithms remain host-backed. See [runtime boundaries](docs/LIBRARY_RUNTIME_BOUNDARIES.md) for limitations.
+- JPEG 2000 encode, decode and metadata `WithBackend` methods report native CUDA versus ffmpeg/ffprobe use; see [runtime boundaries](docs/LIBRARY_RUNTIME_BOUNDARIES.md).
 
 ### Quick Verification
 Test that everything works correctly:

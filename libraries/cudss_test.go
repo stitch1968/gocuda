@@ -2,10 +2,44 @@ package libraries
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stitch1968/gocuda/memory"
 )
+
+func TestCuDSSSymmetricNativeView(t *testing.T) {
+	tests := []struct {
+		name    string
+		rows    []int32
+		columns []int32
+		view    dssNativeMatrixView
+	}{
+		{"diagonal", []int32{0, 1, 2}, []int32{0, 1}, dssNativeFull},
+		{"upper", []int32{0, 2, 3}, []int32{0, 1, 1}, dssNativeUpper},
+		{"lower", []int32{0, 1, 3}, []int32{0, 0, 1}, dssNativeLower},
+		{"full", []int32{0, 2, 4}, []int32{0, 1, 0, 1}, dssNativeLower},
+		{"paired-and-lower", []int32{0, 2, 4, 6}, []int32{0, 1, 0, 1, 1, 2}, dssNativeLower},
+		{"mixed-unpaired", []int32{0, 2, 3, 5}, []int32{0, 1, 1, 1, 2}, dssNativeMixed},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := dssSymmetricNativeView(tc.rows, tc.columns)
+			if got != tc.view {
+				t.Fatalf("view = %v, want %v", got, tc.view)
+			}
+		})
+	}
+}
+
+func TestCuDSSNormalizeMixedSymmetricPattern(t *testing.T) {
+	pattern := dssNormalizeSymmetricPattern([]int32{0, 3, 5, 7}, []int32{2, 0, 1, 1, 0, 2, 1})
+	if !slices.Equal(pattern.rows, []int32{0, 1, 3, 6}) ||
+		!slices.Equal(pattern.columns, []int32{0, 0, 1, 0, 1, 2}) ||
+		!slices.Equal(pattern.sources, []int32{1, 4, 3, 0, 6, 5}) {
+		t.Fatalf("unexpected normalized pattern: %+v", pattern)
+	}
+}
 
 func TestCuDSSSolveAndDeterminant(t *testing.T) {
 	rowPtr, _ := memory.Alloc(3 * 4)

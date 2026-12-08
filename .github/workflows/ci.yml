@@ -133,6 +133,12 @@ jobs:
       - name: Test CUDA mode without cache
         shell: pwsh
         run: .\run_hardware_mode.ps1 -Command @('go','test','-tags','cuda','-v','-count=1','./...')
+      - name: Test CUDA mode with Go race detector
+        shell: pwsh
+        run: .\run_hardware_mode.ps1 -SkipVerify -Command @('go','test','-race','-tags','cuda','-v','-count=1','./...')
+      - name: Check focused native operations with Compute Sanitizer
+        shell: pwsh
+        run: .\verify_windows_cuda_sanitizer.ps1 -SkipVerify
       - name: Require nvcc compilation and GPU launch
         shell: pwsh
         env:
@@ -165,5 +171,5 @@ jobs:
       - name: Test device affinity and peer copies
         run: >-
           go test -tags cuda ./tests ./libraries
-          -run 'TestHardwareStreamAllocationUsesStreamDevice|TestHardwareSetDeviceOnLockedThread|TestHardwareDeviceAffinity|TestMultiGPUP2PCopy|TestNativeLibrarySelectionOnEachDevice|TestNativeBLASStridedBatchedOnEachDevice|TestNVJPEGNativeDecodeOnEachDevice|TestFFTDoubleNativeStreamOnEachDevice|TestCuDNNNativeDoublePrecisionOnEachDevice|TestCuDNNNativeConcurrentExecutionOnEachDevice|TestCuDNNNativeStreamOrderingOnEachDevice|TestCuDSSNativeDeviceAffinityOnEachDevice|TestNativeSparseContextStreamOnEachDevice|TestNativeSparseDenseOnEachDevice|TestNativeSparseMVTransposeOnEachDevice|TestNativeSparseStrictPolicyOnEachDevice'
+          -run 'TestHardwareStreamAllocationUsesStreamDevice|TestHardwareSetDeviceOnLockedThread|TestHardwareDeviceAffinity|TestAllocOnDeviceAndPeerCopy|TestMultiGPUP2PCopy|TestCuTensorNativeDeviceAffinity|TestNVJPEG2000NativeDeviceAffinity|TestNativeLibrarySelectionOnEachDevice|TestNativeBLASStridedBatchedOnEachDevice|TestNVJPEGNativeDecodeOnEachDevice|TestFFTDoubleNativeStreamOnEachDevice|TestCuDNNNativeDoublePrecisionOnEachDevice|TestCuDNNNativeConcurrentExecutionOnEachDevice|TestCuDNNNativeStreamOrderingOnEachDevice|TestCuDSSNativeDeviceAffinityOnEachDevice|TestNativeSparseContextStreamOnEachDevice|TestNativeSparseDenseOnEachDevice|TestNativeSparseMVTransposeOnEachDevice|TestNativeSparseStrictPolicyOnEachDevice'
           -count=1

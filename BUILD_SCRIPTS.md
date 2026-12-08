@@ -112,6 +112,42 @@ powershell -ExecutionPolicy Bypass -File .\run_hardware_mode.ps1 -SkipVerify -Co
 - ✅ Avoids ad hoc shell-specific `PATH` editing before CUDA-tagged runs
 - ✅ Defaults to `go test -tags cuda ./libraries` so native validation is one command
 
+The verifier and wrapper select installed vendor SDK directories matching the
+CUDA toolkit major parsed from `CUDA_PATH\include\cuda.h`. Explicit additional
+search directories remain the caller's responsibility. The verifier checks the
+primary cuDNN and cuDSS DLLs and import libraries rather than auxiliary modules.
+
+### verify_windows_cuda_sanitizer.ps1
+
+Run the focused Windows Compute Sanitizer gate with a CUDA toolkit and GPU:
+
+```powershell
+.\verify_windows_cuda_sanitizer.ps1
+# Choose another port if the default 55321 is unavailable.
+.\verify_windows_cuda_sanitizer.ps1 -Port 55322
+```
+
+The script compiles temporary CUDA test executables and runs memcheck,
+initcheck, synccheck and racecheck on simple native operations, the 2,049-element
+hierarchical scan pipeline, float32 division and scalar multiplication, float64
+arithmetic, scalar multiplication, affine, clamp and sign transforms, fill,
+sequence, SAXPY, sum and matching, float32 sign transforms, fill, sequence, sum,
+argmin/argmax, matching, sort, selection and partition (including the
+2,049-element hierarchical flag scan), sorted uint32 set
+operations, and two-row cuDSS float32 and float64 asynchronous solve pipelines.
+It also tests strided cuTENSOR copies, elementwise addition, reductions and
+planned contraction, and an asynchronous contraction/reduction pipeline.
+It also runs memcheck, initcheck and synccheck on native nvJPEG RGB/BGR
+and optimized-Huffman encoding. Encoder racecheck is excluded because nvJPEG's internal `ACKernel`
+reports warnings on the tested CUDA 13.2 setup.
+It also runs memcheck, synccheck and racecheck on native nvJPEG2000 encode,
+decode and crop. Initcheck is excluded because it reports uninitialized accesses
+inside nvJPEG2000 encoding on the tested setup; their cause is unverified.
+It fails on sanitizer errors, missing CUDA, skipped or missing tests, and removes
+its temporary executables. `-SkipVerify` skips
+the initial SDK environment verifier, not the native tests. The gate was
+validated locally with Windows CUDA 13.2; it is not a full sanitizer suite.
+
 ## Quick Start Recommendations
 
 ### For New Users

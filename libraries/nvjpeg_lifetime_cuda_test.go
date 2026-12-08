@@ -212,6 +212,187 @@ func TestNVJPEGNativePendingCleanupRetry(t *testing.T) {
 	}
 }
 
+func TestNVJPEGNativeEncoderLifetime(t *testing.T) {
+	if err := cuda.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	if !cuda.ShouldUseCuda() || !nvjpegNativeAvailable() {
+		t.Skip("native nvJPEG unavailable")
+	}
+	encoder, err := CreateJpegEncoder(JpegBackendDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := encoder.Destroy(); err != nil {
+			t.Error(err)
+		}
+	}()
+	input, err := memory.AllocDeviceOnlyOnDevice(8*8*3, encoder.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := input.Free(); err != nil {
+			t.Error(err)
+		}
+	}()
+	pixels := bytes.Repeat([]byte{200, 100, 50}, 8*8)
+	if err := memory.CopyHostToDevice(input, pixels); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			encoded, err := encoder.EncodeJpegNative(input, 8, 8, JpegEncodeParams{InputFormat: JpegFormatRGB, Quality: 100})
+			if err != nil {
+				errs <- err
+				return
+			}
+			decoded, err := jpeg.Decode(bytes.NewReader(encoded))
+			if err != nil {
+				errs <- err
+				return
+			}
+			r, g, b, _ := decoded.At(0, 0).RGBA()
+			for i, value := range []uint32{r >> 8, g >> 8, b >> 8} {
+				difference := int(value) - int(pixels[i])
+				if difference < -5 || difference > 5 {
+					errs <- fmt.Errorf("channel %d = %d, want approximately %d", i, value, pixels[i])
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	retention, err := input.Retain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoder.retentions = append(encoder.retentions, retention)
+	deviceID := encoder.deviceID
+	encoder.deviceID = -1
+	if err := encoder.Synchronize(); err == nil {
+		t.Error("expected synchronization on invalid device to fail")
+	}
+	if err := input.Free(); err == nil {
+		t.Error("input retention was released after failed synchronization")
+	}
+	if err := encoder.Destroy(); err == nil {
+		t.Error("expected destruction to preserve pending retention")
+	}
+	encoder.deviceID = deviceID
+	if _, err := encoder.EncodeJpegNative(input, 8, 8, JpegEncodeParams{InputFormat: JpegFormatRGB}); err == nil {
+		t.Error("encoder accepted work after destruction started")
+	}
+	if err := encoder.Synchronize(); err != nil {
+		t.Fatal(err)
+	}
+	if len(encoder.retentions) != 0 {
+		t.Fatal("successful synchronization retained input")
+	}
+	pending, err := memory.AllocWithTypeAndStream(nil, 8, memory.TypePinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	external, err := pending.Retain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoder.pending = append(encoder.pending, pending)
+	t.Cleanup(func() {
+		external.Release()
+		if err := pending.Free(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := encoder.Synchronize(); err == nil {
+		t.Fatal("expected pinned buffer cleanup to fail while retained")
+	}
+	if len(encoder.pending) != 1 || pending.Ptr() == nil {
+		t.Fatal("failed cleanup must remain pending")
+	}
+	external.Release()
+	if err := encoder.Synchronize(); err != nil {
+		t.Fatal(err)
+	}
+	if len(encoder.pending) != 0 || pending.Ptr() != nil {
+		t.Fatal("successful retry must free pending buffer")
+	}
+}
+
+func TestNVJPEGNativeEncoderNumerical(t *testing.T) {
+	if err := cuda.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	if !cuda.ShouldUseCuda() || !nvjpegNativeAvailable() {
+		t.Skip("native nvJPEG unavailable")
+	}
+	encoder, err := CreateJpegEncoder(JpegBackendDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := encoder.Destroy(); err != nil {
+			t.Error(err)
+		}
+	}()
+	input, err := memory.AllocDeviceOnlyOnDevice(8*8*3, encoder.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := input.Free(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, test := range []struct {
+		name   string
+		format JpegFormat
+		pixel  []byte
+	}{
+		{"RGB", JpegFormatRGB, []byte{200, 100, 50}},
+		{"BGR", JpegFormatBGR, []byte{50, 100, 200}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := memory.CopyHostToDevice(input, bytes.Repeat(test.pixel, 8*8)); err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := encoder.EncodeJpegNative(input, 8, 8, JpegEncodeParams{InputFormat: test.format, Quality: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := jpeg.Decode(bytes.NewReader(encoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decoded.Bounds().Dx() != 8 || decoded.Bounds().Dy() != 8 {
+				t.Fatalf("encoded dimensions = %v", decoded.Bounds())
+			}
+			for y := range 8 {
+				for x := range 8 {
+					r, g, b, _ := decoded.At(x, y).RGBA()
+					for i, value := range []uint32{r >> 8, g >> 8, b >> 8} {
+						want := []int{200, 100, 50}[i]
+						if difference := int(value) - want; difference < -5 || difference > 5 {
+							t.Fatalf("pixel (%d,%d) channel %d = %d, want approximately %d", x, y, i, value, want)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNVJPEGNativeHybridDecode(t *testing.T) {
 	if err := cuda.Initialize(); err != nil {
 		t.Fatal(err)

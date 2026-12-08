@@ -219,6 +219,8 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/kernels | NativeGraphNode.DependsOn | DependsOn checks a direct CUDA graph dependency. |
 | github.com/stitch1968/gocuda/kernels | NewNativeOps | NewNativeOps loads the built-in GPU kernels on a device. |
 | github.com/stitch1968/gocuda/kernels | NativeOps.VectorAdd | VectorAdd enqueues float32 vector addition on the GPU. |
+| github.com/stitch1968/gocuda/kernels | NativeOps.AffineFloat32 | Enqueues a fused float32 scalar multiply-add on the GPU. |
+| github.com/stitch1968/gocuda/kernels | NativeOps.ClampFloat32 | Enqueues a float32 clamp on the GPU. |
 | github.com/stitch1968/gocuda/kernels | NativeOps.SAXPY | SAXPY enqueues float32 scaled vector addition on the GPU. |
 | github.com/stitch1968/gocuda/kernels | NativeOps.MatrixMultiply | MatrixMultiply enqueues baseline row-major float32 matrix multiplication. |
 | github.com/stitch1968/gocuda/kernels | NativeOps.Sum | Sum enqueues a float32 reduction using atomic accumulation. |
@@ -298,6 +300,8 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | CreateFilterDescriptor | CreateFilterDescriptor creates a filter descriptor |
 | github.com/stitch1968/gocuda/libraries | CreateJpeg2000Decoder | CreateJpeg2000Decoder creates a new JPEG2000 decoder |
 | github.com/stitch1968/gocuda/libraries | CreateJpeg2000Encoder | CreateJpeg2000Encoder creates a new JPEG2000 encoder |
+| github.com/stitch1968/gocuda/libraries | CreateNativeJpeg2000DecoderOnDevice | Creates a native-only JPEG 2000 decoder on the specified device. |
+| github.com/stitch1968/gocuda/libraries | CreateNativeJpeg2000EncoderOnDevice | Creates a native-only JPEG 2000 encoder on the specified device. |
 | github.com/stitch1968/gocuda/libraries | CreateJpegDecoder | CreateJpegDecoder creates a new JPEG decoder |
 | github.com/stitch1968/gocuda/libraries | CreateJpegEncoder | CreateJpegEncoder creates a new JPEG encoder |
 | github.com/stitch1968/gocuda/libraries | CreateMathContext | CreateMathContext creates a new CUDA Math API context |
@@ -326,15 +330,27 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.CreateContractionPlan | CreateContractionPlan creates an optimized execution plan for tensor contraction |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.Destroy | Destroy cleans up cuTENSOR handle resources |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.ExecuteContractionPlan | ExecuteContractionPlan executes a pre-compiled contraction plan |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.ExecuteContractionPlanAsync | Enqueues a native-only planned contraction on a same-device stream. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.ExecuteContractionPlanWithBackend | Executes a planned contraction and reports the backend actually used, including legacy fallback. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.Synchronize | Waits for pending native work and retries failed cleanup. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorContraction | TensorContraction performs general tensor contraction |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorContractionAsync | Enqueues a native-only contraction with a temporary plan on a same-device stream. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorContractionWithBackend | Executes a contraction and reports the backend actually used, including legacy fallback. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorCopy | Copies in logical row-major order; native-only handles support equal-shape device layout conversion. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorCopyAsync | Enqueues native-only equal-shape copy or layout conversion on a same-device stream. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorCopyWithBackend | Copies synchronously and reports the backend used. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseAdd | TensorElementwiseAdd performs element-wise addition |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseAddAsync | Enqueues native-only elementwise addition on a same-device stream. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseAddWithBackend | Adds synchronously and reports the backend used, including legacy fallback. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseMul | TensorElementwiseMul performs element-wise multiplication |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseMulAsync | Enqueues native-only elementwise multiplication on a same-device stream. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorElementwiseMulWithBackend | Multiplies synchronously and reports the backend used, including legacy fallback. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorPermute | TensorPermute performs tensor permutation (transpose generalization) |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorPermuteWithBackend | Performs a synchronous permutation and reports the backend used, including legacy fallback. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorPermuteAsync | Enqueues native-only permutation on a same-device stream; synchronize the handle before releasing retained resources. |
 | github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorReduce | TensorReduce performs tensor reduction along specified modes |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorReduceWithBackend | Performs a synchronous reduction and reports the backend used, including legacy fallback. |
+| github.com/stitch1968/gocuda/libraries | CuTensorHandle.TensorReduceAsync | Enqueues native-only sum, min, max, mean, L1, L2 or infinity norm reduction on a same-device stream. |
 | github.com/stitch1968/gocuda/libraries | CutlassConvHandle.CutlassConv | CutlassConv performs convolution using CUTLASS |
 | github.com/stitch1968/gocuda/libraries | CutlassConvHandle.Destroy | Destroy cleans up convolution handle resources |
 | github.com/stitch1968/gocuda/libraries | CutlassGemmHandle.CutlassGemm | CutlassGemm performs General Matrix Multiplication using CUTLASS |
@@ -353,17 +369,27 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | DNNHandle.Synchronize | Waits for the handle stream and retries pending cleanup. |
 | github.com/stitch1968/gocuda/libraries | ErrDNNDescriptorInUse | Indicates that active work retains a cuDNN descriptor. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Analyze | Analyze performs symbolic analysis of the sparse matrix |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.AnalyzeAsync | Enqueues strict-native CSR analysis on an explicit stream and retains the matrix until synchronization. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Backend | Reports the cuDSS handle backend. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Destroy | Destroy cleans up DSS handle resources |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Factor | Factor performs numerical factorization |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.FactorAsync | Enqueues strict-native CSR factorization on an explicit stream. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.GetDeterminant | Returns the determinant, or ErrDSSDeterminantUnavailable when disabled. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.GetInertia | Returns ErrDSSInertiaUnavailable for supported factorization modes. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Refactor | Refactor updates the numerical factorization with new values |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.RefactorAsync | Enqueues strict-native factor updates on an explicit stream. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.Solve | Solve solves the linear system Ax = b |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.SolveAsync | Enqueues a strict-native float64 solve ordered with an explicit stream; no host diagnostics. |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.SolveAsyncFloat32 | Enqueues a strict-native float32-buffer solve using device-side float64 conversion; no host diagnostics. |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.SolveBackend | Reports the solve backend for the currently factored matrix. |
 | github.com/stitch1968/gocuda/libraries | DSSHandle.SolveMultiple | Solves multiple right-hand sides and reports diagnostics per solution. |
+| github.com/stitch1968/gocuda/libraries | DSSHandle.Synchronize | Waits for pending cuDSS work and retries cleanup. |
 | github.com/stitch1968/gocuda/libraries | ErrDSSInertiaUnavailable | Indicates that cuDSS inertia is not measured by this wrapper. |
 | github.com/stitch1968/gocuda/libraries | ErrDSSDeterminantUnavailable | Indicates determinant calculation was disabled by DSSConfig.SkipDeterminant. |
 | github.com/stitch1968/gocuda/libraries | ErrDSSNativeOperationUnsupported | Indicates that strict-native cuDSS cannot execute a requested operation or configuration. |
+| github.com/stitch1968/gocuda/libraries | DSSDeviceExecutionError | Reports a nonzero cuDSS device execution status and phase. |
+| github.com/stitch1968/gocuda/libraries | ErrNVJPEGNativeOperationUnsupported | Indicates a native-only JPEG operation cannot run with the state or parameters supplied. |
+| github.com/stitch1968/gocuda/libraries | ErrNVJPEG2000NativeOperationUnsupported | Indicates a native-only JPEG 2000 operation cannot run with the state or parameters supplied. |
 | github.com/stitch1968/gocuda/libraries | DSSMatrix.Destroy | Destroy cleans up DSS matrix resources |
 | github.com/stitch1968/gocuda/libraries | DecodeJpeg2000Image | DecodeJpeg2000Image provides a simple interface for JPEG2000 decoding |
 | github.com/stitch1968/gocuda/libraries | DecodeJpeg2000Quick | DecodeJpeg2000Quick provides a simple interface for JPEG2000 decoding |
@@ -398,25 +424,38 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | GetCutlassVersion | GetCutlassVersion returns the simulated CUTLASS version |
 | github.com/stitch1968/gocuda/libraries | GetFFTSize | GetFFTSize returns the optimal FFT size for a given input size |
 | github.com/stitch1968/gocuda/libraries | GetJpeg2000ImageInfo | GetJpeg2000ImageInfo extracts detailed information from JPEG2000 data |
+| github.com/stitch1968/gocuda/libraries | GetJpeg2000ImageInfoWithBackend | Reports whether image metadata came from nvJPEG2000 or ffprobe. |
+| github.com/stitch1968/gocuda/libraries | GetNativeJpeg2000ImageInfoOnDevice | Probes JPEG 2000 metadata on a selected CUDA device without external-tool fallback. |
 | github.com/stitch1968/gocuda/libraries | GetJpegImageInfo | GetJpegImageInfo extracts basic information from JPEG data without full decoding |
 | github.com/stitch1968/gocuda/libraries | GetOptimalGemmAlgorithm | GetOptimalGemmAlgorithm suggests optimal GEMM algorithm based on problem size |
 | github.com/stitch1968/gocuda/libraries | HelperBackedLibraries | HelperBackedLibraries returns the high-level wrappers that currently rely on helper-backed or simulated implementations in this repository. |
 | github.com/stitch1968/gocuda/libraries | HighPrecisionMath | HighPrecisionMath provides IEEE 754 compliant high-precision operations |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000DecoderState.DecodeJpeg2000 | DecodeJpeg2000 decodes a JPEG2000 image from byte data |
+| github.com/stitch1968/gocuda/libraries | Jpeg2000DecoderState.DecodeJpeg2000Native | Decodes with nvJPEG2000 without external-tool fallback. |
+| github.com/stitch1968/gocuda/libraries | Jpeg2000DecoderState.DecodeJpeg2000WithBackend | Reports whether decoding used nvJPEG2000 or external tools. |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000DecoderState.DecodeJpeg2000Batch | DecodeJpeg2000Batch decodes multiple JPEG2000 images in batch |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000DecoderState.Destroy | Destroy cleans up decoder resources |
+| github.com/stitch1968/gocuda/libraries | Jpeg2000DecoderState.Synchronize | Retries native decode synchronization and pending cleanup after an error. |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.Destroy | Destroy cleans up encoder resources |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.EncodeJpeg2000 | EncodeJpeg2000 encodes image data to JPEG2000 format |
+| github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.EncodeJpeg2000Native | Encodes with nvJPEG2000 without external-tool fallback. |
+| github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.EncodeJpeg2000WithBackend | Reports whether encoding used nvJPEG2000 or ffmpeg. |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.SetCompressionRatio | SetCompressionRatio sets the JPEG2000 compression ratio |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.SetNumLayers | SetNumLayers sets the number of quality layers |
 | github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.SetNumLevels | SetNumLevels sets the number of wavelet decomposition levels |
+| github.com/stitch1968/gocuda/libraries | Jpeg2000EncoderState.Synchronize | Retries native encode synchronization and pending cleanup after an error. |
 | github.com/stitch1968/gocuda/libraries | JpegDecoderState.DecodeJpeg | DecodeJpeg decodes a JPEG image from byte data |
 | github.com/stitch1968/gocuda/libraries | JpegDecoderState.DecodeJpegBatch | DecodeJpegBatch decodes multiple JPEG images in batch |
+| github.com/stitch1968/gocuda/libraries | JpegDecoderState.DecodeJpegNative | Decodes using nvJPEG without falling back to Go. |
+| github.com/stitch1968/gocuda/libraries | JpegDecoderState.DecodeJpegWithBackend | Decodes a JPEG and reports the native CUDA or Go implementation used. |
 | github.com/stitch1968/gocuda/libraries | JpegDecoderState.Destroy | Destroy cleans up decoder resources |
 | github.com/stitch1968/gocuda/libraries | JpegDecoderState.Synchronize | Retries cleanup after failed native decode synchronization. |
 | github.com/stitch1968/gocuda/libraries | JpegEncoderState.Destroy | Destroy cleans up encoder resources |
 | github.com/stitch1968/gocuda/libraries | JpegEncoderState.EncodeJpeg | EncodeJpeg encodes image data to JPEG format |
+| github.com/stitch1968/gocuda/libraries | JpegEncoderState.EncodeJpegNative | Encodes using nvJPEG without falling back to Go. |
+| github.com/stitch1968/gocuda/libraries | JpegEncoderState.EncodeJpegWithBackend | Encodes a JPEG and reports the native CUDA or Go implementation used. |
 | github.com/stitch1968/gocuda/libraries | JpegEncoderState.SetQuality | SetQuality sets the JPEG encoding quality (0-100) |
+| github.com/stitch1968/gocuda/libraries | JpegEncoderState.Synchronize | Retries cleanup after failed native encode synchronization. |
 | github.com/stitch1968/gocuda/libraries | LUInfo.Destroy | No doc comment available. |
 | github.com/stitch1968/gocuda/libraries | LibraryReadinessMatrix | LibraryReadinessMatrix returns the current readiness state for high-level CUDA ecosystem wrappers exposed by this repository. |
 | github.com/stitch1968/gocuda/libraries | NewNativeBLAS | NewNativeBLAS creates a cuBLAS handle on a native stream. |
@@ -506,38 +545,90 @@ whether an operation runs on the GPU. See [runtime boundaries](LIBRARY_RUNTIME_B
 | github.com/stitch1968/gocuda/libraries | TensorMatMul | TensorMatMul performs matrix multiplication using tensor operations |
 | github.com/stitch1968/gocuda/libraries | TensorPlan.Destroy | Destroy destroys a tensor plan and frees its resources |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAdd | Enqueues float32 elementwise addition on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAddFloat64 | Enqueues float64 elementwise addition on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformSubtractFloat64 | Enqueues float64 elementwise subtraction on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformMultiplyFloat64 | Enqueues float64 elementwise multiplication on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformDivideFloat64 | Enqueues float64 elementwise division on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformScaleFloat64 | Enqueues round-to-nearest float64 scalar multiplication on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAffineFloat64 | Enqueues fused float64 scalar multiplication and addition on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformClampFloat64 | Enqueues an inclusive, bit-preserving float64 clamp on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAbsFloat64 | Clears float64 sign bits without changing NaN payloads. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformNegateFloat64 | Flips float64 sign bits without changing NaN payloads. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformSubtract | Enqueues float32 elementwise subtraction on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformMultiply | Enqueues float32 elementwise multiplication on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformScale | Enqueues round-to-nearest float32 scalar multiplication on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAffine | Enqueues fused float32 scalar multiplication and addition on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformClamp | Enqueues an inclusive float32 clamp on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformDivide | Enqueues round-to-nearest float32 elementwise division on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformAbs | Clears float32 sign bits without changing NaN payloads. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformNegate | Flips float32 sign bits without changing NaN payloads. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Fill | Enqueues a bit-preserving float32 fill on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.FillFloat64 | Enqueues a bit-preserving float64 fill on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Sequence | Enqueues a float32 arithmetic sequence using a fused multiply-add on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SequenceFloat64 | Enqueues a float64 arithmetic sequence using a fused multiply-add on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformSAXPY | Enqueues in-place float32 scaled addition with fused multiply-add on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.TransformSAXPYFloat64 | Enqueues in-place float64 scaled addition with fused multiply-add on a native stream. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.Sum | Enqueues a nondeterministic float32 sum on a native stream. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SumFloat64 | Enqueues a nondeterministic float64 sum on a native stream. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.CountEqual | Enqueues a float32 equality count into a device uint32. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.FindFirst | Enqueues the first matching float32 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.CountEqualFloat64 | Enqueues a float64 equality count into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.FindFirstFloat64 | Enqueues the first matching float64 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ArgMinFloat64 | Enqueues the first minimum float64 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ArgMaxFloat64 | Enqueues the first maximum float64 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.MinElementFloat64 | Enqueues the first minimum's float64 value and uint32 index into device buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.MaxElementFloat64 | Enqueues the first maximum's float64 value and uint32 index into device buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ArgMin | Enqueues the first minimum float32 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ArgMax | Enqueues the first maximum float32 index into a device uint32. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.MinElement | Enqueues the first minimum's float32 value and uint32 index into device buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.MaxElement | Enqueues the first maximum's float32 value and uint32 index into device buffers. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.SelectEqual | Stably selects float32 values equal to a target, with device count and scratch buffers. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.PartitionEqual | Stably partitions float32 values by equality, with device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SelectPredicate | Stably selects float32 values matching nonzero, positive, negative, index_even, even, or odd, with device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.PartitionPredicate | Stably partitions float32 values by nonzero, positive, negative, index_even, even, or odd, with device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Unique | Stably removes adjacent IEEE-equal float32 values using caller-provided flag scratch and a device count. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SelectEqualFloat64 | Stably selects matching float64 values using caller-provided flag scratch and a device count. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.PartitionEqualFloat64 | Stably partitions float64 values by equality using caller-provided flag scratch and a device count. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.UniqueFloat64 | Stably removes adjacent IEEE-equal float64 values using caller-provided flag scratch and a device count. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SetUnionUint32 | Unions sorted uint32 multisets using device count and scratch buffers. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SetSymmetricDifferenceUint32 | Computes sorted uint32 multiset symmetric difference using device count and scratch buffers. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.SetIntersectionUint32 | Intersects sorted uint32 multisets using device count and scratch buffers. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.SetDifferenceUint32 | Computes sorted uint32 multiset difference using device count and scratch buffers. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.InclusiveScan | Enqueues a float32 inclusive scan using caller-provided scratch. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.ExclusiveScan | Enqueues a float32 exclusive scan using caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ExclusiveScanWithInit | Enqueues a float32 exclusive scan with an initial value using caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.InclusiveScanFloat64 | Enqueues a float64 inclusive scan using caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.ExclusiveScanFloat64 | Enqueues a float64 exclusive scan using caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.Merge | Enqueues a stable merge of two finite ascending float32 sequences. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.Sort | Enqueues an unstable baseline float32 bitonic sort with caller-provided scratch. |
+| github.com/stitch1968/gocuda/libraries | NativeThrustContext.SortFloat64 | Enqueues an unstable baseline float64 bitonic sort with caller-provided padded scratch; NaNs sort after numbers and -0 before +0. |
 | github.com/stitch1968/gocuda/libraries | NativeThrustContext.Close | Synchronizes outstanding work and unloads GPU kernels. |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Copy | Copy copies elements from source to destination |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.CopyIf | CopyIf copies elements that satisfy predicate |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Count | Count counts occurrences of value |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Copy | Copies elements from source to destination; PolicyCudaStrict uses a native device copy and never falls back to host execution. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.CopyIf | Copies matching elements; PolicyCudaStrict supports nonzero, positive, negative, index_even, even, and odd using native float32 selection. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Count | Counts occurrences; PolicyCudaStrict uses the native float32 equality-count kernel. |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.DestroyContext | DestroyContext cleans up Thrust context |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.ExclusiveScan | ExclusiveScan performs exclusive prefix sum |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.Fill | Fill fills memory with specified value |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Find | Find locates first occurrence of value |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Find | Locates the first occurrence; PolicyCudaStrict uses the native float32 find kernel. |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.Generate | Generate fills memory using generator function |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.MaxElement | MaxElement finds maximum element |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Merge | Merge merges two sorted sequences |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Merge | Merges sorted sequences; PolicyCudaStrict uses a stable native merge for finite float32 values, preserving left-before-right order for equal keys. |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.MinElement | MinElement finds minimum element |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Partition | Partition partitions elements based on predicate |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Partition | Partitions elements by predicate; PolicyCudaStrict supports nonzero, positive, negative, index_even, even, and odd using native stable partition. |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.Reduce | Reduce performs parallel reduction |
 | github.com/stitch1968/gocuda/libraries | ThrustContext.Scan | Scan performs inclusive prefix sum |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.SetIntersection | SetIntersection computes intersection of two sorted sequences |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.SetUnion | SetUnion computes union of two sorted sequences |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Sort | Sort sorts elements in ascending order |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.SortByKey | SortByKey sorts key-value pairs by keys |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Transform | Transform applies unary operation to each element |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.TransformBinary | TransformBinary applies binary operation to pairs of elements |
-| github.com/stitch1968/gocuda/libraries | ThrustContext.Unique | Unique removes consecutive duplicate elements |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.SetIntersection | Computes the distinct intersection of sorted sequences; PolicyCudaStrict performs stable compaction on the GPU for finite float32 values. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.SetUnion | Computes the union of sorted sequences; PolicyCudaStrict merges and stably deduplicates finite float32 values on the GPU. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Sort | Sorts in ascending order; PolicyCudaStrict uses the native baseline float32 GPU sort. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Scan | Performs an inclusive prefix sum; PolicyCudaStrict uses the native float32 scan. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.ExclusiveScan | Performs an exclusive prefix sum with an initial value; PolicyCudaStrict uses the native float32 scan. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Reduce | Reduces values with an initial value; PolicyCudaStrict performs the data reduction with the native float32 sum kernel. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.MinElement | Finds the minimum and its index; PolicyCudaStrict uses the native float32 extremum reduction. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.MaxElement | Finds the maximum and its index; PolicyCudaStrict uses the native float32 extremum reduction. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.SortByKey | Sorts finite float32 key-value pairs stably by key on the GPU under PolicyCudaStrict. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Transform | Applies a unary operation; PolicyCudaStrict supports identity, negate, square, abs, and index via native GPU operations. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.TransformBinary | Applies a binary operation; PolicyCudaStrict uses native add/subtract/multiply/divide GPU kernels. |
+| github.com/stitch1968/gocuda/libraries | ThrustContext.Unique | Removes consecutive duplicate elements; PolicyCudaStrict uses the native float32 compaction kernel. |
 | github.com/stitch1968/gocuda/libraries | VectorMath | VectorMath performs element-wise mathematical operations with default settings |
 | github.com/stitch1968/gocuda/libraries | VerifyProductionReadiness | VerifyProductionReadiness reports whether the currently exposed high-level library surface meets the repository's production-readiness gate. |
 | github.com/stitch1968/gocuda/memory | Alloc | Alloc allocates memory. Call Free when the allocation is no longer needed. |

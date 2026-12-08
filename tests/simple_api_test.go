@@ -3,6 +3,7 @@ package tests
 import (
 	"errors"
 	"math"
+	"os"
 	"testing"
 
 	cuda "github.com/stitch1968/gocuda"
@@ -22,6 +23,9 @@ func TestSimpleNativeOperations(t *testing.T) {
 	}
 	a, b := []float32{1, 2}, []float32{3, 4}
 	if !cuda.ShouldUseCuda() {
+		if os.Getenv("GOCUDA_REQUIRE_NATIVE_TEST") == "1" {
+			t.Fatal("native CUDA is required for this test")
+		}
 		if _, err := cuda.SimpleVectorAddNative(0, a, b); !errors.Is(err, streams.ErrNativeCUDAUnavailable) {
 			t.Fatalf("vector error = %v, want native CUDA unavailable", err)
 		}

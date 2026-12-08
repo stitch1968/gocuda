@@ -6,14 +6,19 @@ import (
 
 	"github.com/stitch1968/gocuda/internal"
 	"github.com/stitch1968/gocuda/memory"
+	"github.com/stitch1968/gocuda/streams"
 )
 
 type dssPendingOperation struct {
-	cleanup    func() error
-	retentions []*memory.Retention
+	synchronize     func() error
+	check           func() error
+	cleanup         func() error
+	retentions      []*memory.Retention
+	streamRetention *streams.NativeStreamRetention
 }
 
-// Synchronize waits for the native default stream and retries pending cleanup.
+// Synchronize waits for pending native work, reports cuDSS device execution
+// errors, and retries pending status queries and cleanup.
 func (handle *DSSHandle) Synchronize() error {
 	if handle == nil {
 		return fmt.Errorf("nil cuDSS handle")
@@ -38,14 +43,37 @@ func (handle *DSSHandle) synchronizeLocked() error {
 	handle.pendingMatrices = nil
 	var errs []error
 	remaining := handle.pendingOperations[:0]
-	for _, pending := range handle.pendingOperations {
+	for i := range handle.pendingOperations {
+		pending := &handle.pendingOperations[i]
+		if pending.synchronize != nil {
+			if err := pending.synchronize(); err != nil {
+				errs = append(errs, err)
+				remaining = append(remaining, *pending)
+				continue
+			}
+			pending.synchronize = nil
+		}
+		if pending.check != nil {
+			if err := internal.RunOnDevice(handle.deviceID, pending.check); err != nil {
+				errs = append(errs, err)
+				var executionErr *DSSDeviceExecutionError
+				if !errors.As(err, &executionErr) {
+					remaining = append(remaining, *pending)
+					continue
+				}
+			}
+			pending.check = nil
+		}
 		err := internal.RunOnDevice(handle.deviceID, pending.cleanup)
 		if err != nil {
 			errs = append(errs, err)
-			remaining = append(remaining, pending)
+			remaining = append(remaining, *pending)
 			continue
 		}
 		releaseLibraryBuffers(pending.retentions)
+		if pending.streamRetention != nil {
+			pending.streamRetention.Release()
+		}
 	}
 	handle.pendingOperations = remaining
 	return errors.Join(errs...)

@@ -599,22 +599,37 @@ func (handle *CuTensorHandle) TensorContraction(
 	tensorC *memory.Memory, descC *CuTensorDescriptor, modesC []int,
 	algorithm ContractionAlgorithm) error {
 
+	_, err := handle.TensorContractionWithBackend(alpha, tensorA, descA, modesA, tensorB, descB, modesB, beta, tensorC, descC, modesC, algorithm)
+	return err
+}
+
+// TensorContractionWithBackend reports the backend used by a successful
+// synchronous contraction, including legacy fallback. On error the backend is
+// empty; native execution may still have submitted work before failing.
+func (handle *CuTensorHandle) TensorContractionWithBackend(
+	alpha float64,
+	tensorA *memory.Memory, descA *CuTensorDescriptor, modesA []int,
+	tensorB *memory.Memory, descB *CuTensorDescriptor, modesB []int,
+	beta float64,
+	tensorC *memory.Memory, descC *CuTensorDescriptor, modesC []int,
+	algorithm ContractionAlgorithm) (LibraryImplementationMode, error) {
+
 	if err := handle.lockActive(); err != nil {
-		return err
+		return "", err
 	}
 	defer handle.mu.Unlock()
 	if tensorA == nil || tensorB == nil || tensorC == nil {
-		return fmt.Errorf("tensor pointers cannot be nil")
+		return "", fmt.Errorf("tensor pointers cannot be nil")
 	}
 
 	if err := validateCuTensorContraction(descA, modesA, descB, modesB, descC, modesC); err != nil {
-		return err
+		return "", err
 	}
 	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
-		return err
+		return "", err
 	}
 	if handle.nativeOnly && algorithm != ContractionAlgoDefault {
-		return fmt.Errorf("%w: non-default contraction algorithms are not implemented", ErrCuTensorUnsupported)
+		return "", fmt.Errorf("%w: non-default contraction algorithms are not implemented", ErrCuTensorUnsupported)
 	}
 
 	// Create contraction descriptor
@@ -635,14 +650,61 @@ func (handle *CuTensorHandle) TensorContraction(
 			return executeNativeTensorContraction(handle, contractionDesc, tensorA, tensorB, tensorC)
 		})
 		if err == nil {
-			return nil
+			return ImplementationModeNativeCUDA, nil
 		}
 		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
-			return err
+			return "", err
 		}
 	}
 
-	return executeTensorContraction(contractionDesc, tensorA, tensorB, tensorC)
+	if err := executeTensorContraction(contractionDesc, tensorA, tensorB, tensorC); err != nil {
+		return "", err
+	}
+	return ImplementationModeValidatedGo, nil
+}
+
+// TensorContractionAsync enqueues a native-only contraction using a temporary
+// plan. Setup may block. The plan, stream and buffers remain retained until
+// Synchronize, another handle operation or Destroy completes. Synchronize even
+// after an error, since work may have been submitted.
+func (handle *CuTensorHandle) TensorContractionAsync(
+	stream *streams.NativeStream, alpha float64,
+	tensorA *memory.Memory, descA *CuTensorDescriptor, modesA []int,
+	tensorB *memory.Memory, descB *CuTensorDescriptor, modesB []int,
+	beta float64,
+	tensorC *memory.Memory, descC *CuTensorDescriptor, modesC []int,
+	algorithm ContractionAlgorithm) error {
+
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if !handle.nativeOnly {
+		return fmt.Errorf("%w: asynchronous contraction requires a native-only handle", ErrCuTensorUnsupported)
+	}
+	if stream == nil || stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream must belong to the cuTENSOR handle device")
+	}
+	if tensorA == nil || tensorB == nil || tensorC == nil {
+		return fmt.Errorf("tensor pointers cannot be nil")
+	}
+	if err := validateCuTensorContraction(descA, modesA, descB, modesB, descC, modesC); err != nil {
+		return err
+	}
+	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
+		return err
+	}
+	if algorithm != ContractionAlgoDefault {
+		return fmt.Errorf("%w: non-default contraction algorithms are not implemented", ErrCuTensorUnsupported)
+	}
+	desc := &ContractionDescriptor{
+		TensorA: descA, TensorB: descB, TensorC: descC,
+		ModesA: modesA, ModesB: modesB, ModesC: modesC,
+		Alpha: alpha, Beta: beta, Algorithm: algorithm,
+	}
+	return handle.runNative(func() error {
+		return executeNativeTensorContractionAsync(handle, stream, desc, tensorA, tensorB, tensorC)
+	})
 }
 
 // BatchedTensorContraction performs batched tensor contractions
@@ -686,32 +748,18 @@ func (handle *CuTensorHandle) TensorElementwiseAdd(
 	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
 	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) error {
 
-	if err := handle.lockActive(); err != nil {
-		return err
-	}
-	defer handle.mu.Unlock()
-	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
-		return err
-	}
-	if tensorA == nil || tensorB == nil || tensorC == nil {
-		return fmt.Errorf("tensor pointers cannot be nil")
-	}
-	if !validateTensorCompatibility(descA, descB, descC) {
-		return fmt.Errorf("tensor dimensions are not compatible for element-wise operations")
-	}
-	if handle.useNativeTensorLayouts(descA, descB, descC) {
-		err := handle.runNative(func() error {
-			return executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, false)
-		})
-		if err == nil {
-			return nil
-		}
-		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
-			return err
-		}
-	}
+	_, err := handle.TensorElementwiseAddWithBackend(alpha, tensorA, descA, beta, tensorB, descB, gamma, tensorC, descC)
+	return err
+}
 
-	return executeTensorElementwise(descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, false)
+// TensorElementwiseAddWithBackend reports the backend used by a successful
+// synchronous addition. On error the backend is empty; native execution may
+// still have submitted work before failing.
+func (handle *CuTensorHandle) TensorElementwiseAddWithBackend(
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
+	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) (LibraryImplementationMode, error) {
+	return handle.tensorElementwiseWithBackend(alpha, tensorA, descA, beta, tensorB, descB, gamma, tensorC, descC, false)
 }
 
 // TensorElementwiseMul performs element-wise multiplication
@@ -720,32 +768,99 @@ func (handle *CuTensorHandle) TensorElementwiseMul(
 	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
 	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) error {
 
+	_, err := handle.TensorElementwiseMulWithBackend(alpha, tensorA, descA, beta, tensorB, descB, gamma, tensorC, descC)
+	return err
+}
+
+// TensorElementwiseMulWithBackend reports the backend used by a successful
+// synchronous multiplication. On error the backend is empty; native execution
+// may still have submitted work before failing.
+func (handle *CuTensorHandle) TensorElementwiseMulWithBackend(
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
+	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) (LibraryImplementationMode, error) {
+	return handle.tensorElementwiseWithBackend(alpha, tensorA, descA, beta, tensorB, descB, gamma, tensorC, descC, true)
+}
+
+func (handle *CuTensorHandle) tensorElementwiseWithBackend(
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
+	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor, multiply bool) (LibraryImplementationMode, error) {
+	if err := handle.lockActive(); err != nil {
+		return "", err
+	}
+	defer handle.mu.Unlock()
+	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
+		return "", err
+	}
+	if tensorA == nil || tensorB == nil || tensorC == nil {
+		return "", fmt.Errorf("tensor pointers cannot be nil")
+	}
+	if !validateTensorCompatibility(descA, descB, descC) {
+		return "", fmt.Errorf("tensor dimensions are not compatible for element-wise operations")
+	}
+	if handle.useNativeTensorLayouts(descA, descB, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, multiply)
+		})
+		if err == nil {
+			return ImplementationModeNativeCUDA, nil
+		}
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
+			return "", err
+		}
+	}
+
+	if err := executeTensorElementwise(descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, multiply); err != nil {
+		return "", err
+	}
+	return ImplementationModeValidatedGo, nil
+}
+
+// TensorElementwiseAddAsync enqueues native-only elementwise addition on stream.
+// Its synchronization and retention rules match TensorPermuteAsync.
+func (handle *CuTensorHandle) TensorElementwiseAddAsync(
+	stream *streams.NativeStream,
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
+	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) error {
+	return handle.tensorElementwiseAsync(stream, alpha, tensorA, descA, beta, tensorB, descB, gamma, tensorC, descC, false)
+}
+
+// TensorElementwiseMulAsync enqueues native-only elementwise multiplication on
+// stream. Its synchronization and retention rules match TensorPermuteAsync.
+func (handle *CuTensorHandle) TensorElementwiseMulAsync(
+	stream *streams.NativeStream,
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
+	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor) error {
+	return handle.tensorElementwiseAsync(stream, alpha, tensorA, descA, beta, tensorB, descB, gamma, tensorC, descC, true)
+}
+
+func (handle *CuTensorHandle) tensorElementwiseAsync(
+	stream *streams.NativeStream,
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorB *memory.Memory, descB *CuTensorDescriptor,
+	gamma float64, tensorC *memory.Memory, descC *CuTensorDescriptor, multiply bool) error {
 	if err := handle.lockActive(); err != nil {
 		return err
 	}
 	defer handle.mu.Unlock()
-	if err := handle.validateNativeStridedDescriptors(descA, descB, descC); err != nil {
-		return err
+	if !handle.nativeOnly {
+		return fmt.Errorf("%w: asynchronous elementwise operations require a native-only handle", ErrCuTensorUnsupported)
 	}
-	if tensorA == nil || tensorB == nil || tensorC == nil {
-		return fmt.Errorf("tensor pointers cannot be nil")
+	if stream == nil || tensorA == nil || tensorB == nil || tensorC == nil {
+		return fmt.Errorf("stream and tensor pointers cannot be nil")
+	}
+	if stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream device does not match cuTENSOR handle device")
 	}
 	if !validateTensorCompatibility(descA, descB, descC) {
-		return fmt.Errorf("tensor dimensions are not compatible for element-wise operations")
+		return fmt.Errorf("tensor dimensions and data types are not compatible for element-wise operations")
 	}
-	if handle.useNativeTensorLayouts(descA, descB, descC) {
-		err := handle.runNative(func() error {
-			return executeNativeTensorElementwise(handle, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, true)
-		})
-		if err == nil {
-			return nil
-		}
-		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
-			return err
-		}
-	}
-
-	return executeTensorElementwise(descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, true)
+	return handle.runNative(func() error {
+		return executeNativeTensorElementwiseAsync(handle, stream, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, multiply)
+	})
 }
 
 // Tensor Reduction Operations
@@ -756,13 +871,47 @@ func (handle *CuTensorHandle) TensorReduce(
 	beta float64, tensorC *memory.Memory, descC *CuTensorDescriptor,
 	reduceModes []int, reductionOp TensorReduction) error {
 
+	_, err := handle.TensorReduceWithBackend(alpha, tensorA, descA, beta, tensorC, descC, reduceModes, reductionOp)
+	return err
+}
+
+// TensorReduceWithBackend reports the backend used by a successful
+// synchronous reduction, including legacy fallback. On error the backend is
+// empty; native execution may still have submitted work before failing.
+func (handle *CuTensorHandle) TensorReduceWithBackend(
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorC *memory.Memory, descC *CuTensorDescriptor,
+	reduceModes []int, reductionOp TensorReduction) (LibraryImplementationMode, error) {
+
 	if err := handle.lockActive(); err != nil {
-		return err
+		return "", err
 	}
 	defer handle.mu.Unlock()
 	if err := handle.validateNativeStridedDescriptors(descA, descC); err != nil {
-		return err
+		return "", err
 	}
+	if err := validateCuTensorReduction(tensorA, descA, tensorC, descC, reduceModes, reductionOp); err != nil {
+		return "", err
+	}
+	if handle.useNativeTensorLayouts(descA, descC) {
+		err := handle.runNative(func() error {
+			return executeNativeTensorReduce(handle, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+		})
+		if err == nil {
+			return ImplementationModeNativeCUDA, nil
+		}
+		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
+			return "", err
+		}
+	}
+
+	if err := executeTensorReduce(descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta); err != nil {
+		return "", err
+	}
+	return ImplementationModeValidatedGo, nil
+}
+
+func validateCuTensorReduction(tensorA *memory.Memory, descA *CuTensorDescriptor, tensorC *memory.Memory, descC *CuTensorDescriptor, reduceModes []int, reductionOp TensorReduction) error {
 	if tensorA == nil || tensorC == nil || descA == nil || descC == nil {
 		return fmt.Errorf("tensor pointers and descriptors cannot be nil")
 	}
@@ -796,19 +945,36 @@ func (handle *CuTensorHandle) TensorReduce(
 	if !slices.Equal(expected, descC.dimensions) {
 		return fmt.Errorf("reduction output dimensions do not match unreduced dimensions")
 	}
-	if handle.useNativeTensorLayouts(descA, descC) {
-		err := handle.runNative(func() error {
-			return executeNativeTensorReduce(handle, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
-		})
-		if err == nil {
-			return nil
-		}
-		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
-			return err
-		}
-	}
+	return nil
+}
 
-	return executeTensorReduce(descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+// TensorReduceAsync enqueues a native-only sum, min, max, mean, L1, L2 or
+// infinity norm reduction. Synchronization and retention rules match
+// TensorPermuteAsync.
+func (handle *CuTensorHandle) TensorReduceAsync(
+	stream *streams.NativeStream, alpha float64,
+	tensorA *memory.Memory, descA *CuTensorDescriptor,
+	beta float64, tensorC *memory.Memory, descC *CuTensorDescriptor,
+	reduceModes []int, reductionOp TensorReduction) error {
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if !handle.nativeOnly {
+		return fmt.Errorf("%w: asynchronous reduction requires a native-only handle", ErrCuTensorUnsupported)
+	}
+	if stream == nil {
+		return fmt.Errorf("stream cannot be nil")
+	}
+	if stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream device does not match cuTENSOR handle device")
+	}
+	if err := validateCuTensorReduction(tensorA, descA, tensorC, descC, reduceModes, reductionOp); err != nil {
+		return err
+	}
+	return handle.runNative(func() error {
+		return executeNativeTensorReduceAsync(handle, stream, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+	})
 }
 
 // Tensor Transformation Operations
@@ -819,32 +985,47 @@ func (handle *CuTensorHandle) TensorPermute(
 	tensorC *memory.Memory, descC *CuTensorDescriptor,
 	perm []int) error {
 
+	_, err := handle.TensorPermuteWithBackend(alpha, tensorA, descA, tensorC, descC, perm)
+	return err
+}
+
+// TensorPermuteWithBackend reports the backend used by a successful
+// synchronous permutation, including legacy fallback. On error the backend is
+// empty; native execution may still have submitted work before failing.
+func (handle *CuTensorHandle) TensorPermuteWithBackend(
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	tensorC *memory.Memory, descC *CuTensorDescriptor,
+	perm []int) (LibraryImplementationMode, error) {
+
 	if err := handle.lockActive(); err != nil {
-		return err
+		return "", err
 	}
 	defer handle.mu.Unlock()
 	if err := handle.validateNativeStridedDescriptors(descA, descC); err != nil {
-		return err
+		return "", err
 	}
 	if tensorA == nil || tensorC == nil || descA == nil || descC == nil {
-		return fmt.Errorf("tensor pointers and descriptors cannot be nil")
+		return "", fmt.Errorf("tensor pointers and descriptors cannot be nil")
 	}
 	if err := validateCuTensorPermutation(descA, descC, perm); err != nil {
-		return err
+		return "", err
 	}
 	if handle.useNativeTensorLayouts(descA, descC) {
 		err := handle.runNative(func() error {
 			return executeNativeTensorPermute(handle, descA, tensorA, descC, tensorC, perm, alpha)
 		})
 		if err == nil {
-			return nil
+			return ImplementationModeNativeCUDA, nil
 		}
 		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
-			return err
+			return "", err
 		}
 	}
 
-	return executeTensorPermute(descA, tensorA, descC, tensorC, perm, alpha)
+	if err := executeTensorPermute(descA, tensorA, descC, tensorC, perm, alpha); err != nil {
+		return "", err
+	}
+	return ImplementationModeValidatedGo, nil
 }
 
 // TensorPermuteAsync enqueues a native-only permutation on stream. The stream
@@ -907,36 +1088,54 @@ func (handle *CuTensorHandle) TensorCopy(
 	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
 	tensorC *memory.Memory, descC *CuTensorDescriptor) error {
 
+	_, err := handle.TensorCopyWithBackend(alpha, tensorA, descA, tensorC, descC)
+	return err
+}
+
+// TensorCopyWithBackend reports the backend used by a successful synchronous
+// copy. On error the backend is empty; native execution may still have
+// submitted work before failing.
+func (handle *CuTensorHandle) TensorCopyWithBackend(
+	alpha float64, tensorA *memory.Memory, descA *CuTensorDescriptor,
+	tensorC *memory.Memory, descC *CuTensorDescriptor) (LibraryImplementationMode, error) {
+
 	if err := handle.lockActive(); err != nil {
-		return err
+		return "", err
 	}
 	defer handle.mu.Unlock()
 	if err := handle.validateNativeStridedDescriptors(descA, descC); err != nil {
-		return err
+		return "", err
 	}
 	if tensorA == nil || tensorC == nil || descA == nil || descC == nil {
-		return fmt.Errorf("tensor pointers and descriptors cannot be nil")
+		return "", fmt.Errorf("tensor pointers and descriptors cannot be nil")
 	}
 	if descA.dataType != descC.dataType {
-		return fmt.Errorf("tensor copy requires matching data types")
+		return "", fmt.Errorf("tensor copy requires matching data types")
 	}
 	if !validateTensorSameSize(descA, descC) {
-		return fmt.Errorf("tensors must have the same total size for copy operation")
+		return "", fmt.Errorf("tensors must have the same total size for copy operation")
 	}
 	if handle.native && handle.nativeOnly && slices.Equal(descA.dimensions, descC.dimensions) && tensorA.Ptr() != tensorC.Ptr() {
 		perm := make([]int, len(descA.dimensions))
 		for i := range perm {
 			perm[i] = i
 		}
-		return handle.runNative(func() error {
+		err := handle.runNative(func() error {
 			return executeNativeTensorPermute(handle, descA, tensorA, descC, tensorC, perm, alpha)
 		})
+		if err != nil {
+			return "", err
+		}
+		return ImplementationModeNativeCUDA, nil
 	}
 	if handle.nativeOnly {
-		return errCuTensorUnsupported
+		return "", errCuTensorUnsupported
 	}
 
-	return executeTensorCopy(descA, tensorA, descC, tensorC, alpha)
+	if err := executeTensorCopy(descA, tensorA, descC, tensorC, alpha); err != nil {
+		return "", err
+	}
+	return ImplementationModeValidatedGo, nil
 }
 
 // TensorCopyAsync enqueues a native-only equal-shape copy or layout conversion
@@ -1063,33 +1262,36 @@ func (handle *CuTensorHandle) ExecuteContractionPlan(
 	beta float64,
 	tensorC *memory.Memory) error {
 
+	_, err := handle.ExecuteContractionPlanWithBackend(plan, alpha, tensorA, tensorB, beta, tensorC)
+	return err
+}
+
+// ExecuteContractionPlanWithBackend executes a contraction and reports the
+// backend actually used, including legacy fallback. On error the backend is
+// empty; native execution may still have submitted work before failing.
+func (handle *CuTensorHandle) ExecuteContractionPlanWithBackend(
+	plan *TensorPlan,
+	alpha float64,
+	tensorA *memory.Memory, tensorB *memory.Memory,
+	beta float64,
+	tensorC *memory.Memory) (LibraryImplementationMode, error) {
+
 	if err := handle.lockActive(); err != nil {
-		return err
+		return "", err
 	}
 	defer handle.mu.Unlock()
-	if plan == nil {
-		return fmt.Errorf("invalid or destroyed plan")
-	}
-	if plan.owner != handle {
-		return fmt.Errorf("contraction plan belongs to a different cuTENSOR handle")
-	}
-	if tensorA == nil || tensorB == nil || tensorC == nil {
-		return fmt.Errorf("tensor pointers cannot be nil")
-	}
-	if plan.handle == nil {
-		if !plan.native || plan.nativeHandle == 0 {
-			return fmt.Errorf("invalid or destroyed plan")
-		}
+	if err := handle.validateContractionPlanExecution(plan, tensorA, tensorB, tensorC); err != nil {
+		return "", err
 	}
 	if handle.native && plan.native {
 		err := handle.runNative(func() error {
 			return executeNativeContractionPlan(handle, plan, alpha, tensorA, tensorB, beta, tensorC)
 		})
 		if err == nil {
-			return nil
+			return ImplementationModeNativeCUDA, nil
 		}
 		if handle.pending != nil || handle.nativeOnly || !errors.Is(err, errCuTensorUnsupported) {
-			return err
+			return "", err
 		}
 	}
 
@@ -1101,7 +1303,7 @@ func (handle *CuTensorHandle) ExecuteContractionPlan(
 		}
 		newWorkspace, err := memory.Alloc(plan.workspaceSize)
 		if err != nil {
-			return fmt.Errorf("failed to allocate larger workspace: %v", err)
+			return "", fmt.Errorf("failed to allocate larger workspace: %v", err)
 		}
 		handle.workspace = newWorkspace
 	}
@@ -1118,7 +1320,56 @@ func (handle *CuTensorHandle) ExecuteContractionPlan(
 		Algorithm: plan.algorithm,
 		Workspace: handle.workspace,
 	}
-	return executeTensorContraction(contractionDesc, tensorA, tensorB, tensorC)
+	if err := executeTensorContraction(contractionDesc, tensorA, tensorB, tensorC); err != nil {
+		return "", err
+	}
+	return ImplementationModeValidatedGo, nil
+}
+
+func (handle *CuTensorHandle) validateContractionPlanExecution(plan *TensorPlan, tensorA, tensorB, tensorC *memory.Memory) error {
+	if plan == nil {
+		return fmt.Errorf("invalid or destroyed plan")
+	}
+	if plan.owner != handle {
+		return fmt.Errorf("contraction plan belongs to a different cuTENSOR handle")
+	}
+	if tensorA == nil || tensorB == nil || tensorC == nil {
+		return fmt.Errorf("tensor pointers cannot be nil")
+	}
+	if plan.handle == nil && (!plan.native || plan.nativeHandle == 0) {
+		return fmt.Errorf("invalid or destroyed plan")
+	}
+	return nil
+}
+
+// ExecuteContractionPlanAsync enqueues a native-only planned contraction on
+// stream. Its synchronization and retention rules match TensorPermuteAsync;
+// destroying the plan also drains pending work on its owner handle.
+func (handle *CuTensorHandle) ExecuteContractionPlanAsync(
+	stream *streams.NativeStream, plan *TensorPlan, alpha float64,
+	tensorA *memory.Memory, tensorB *memory.Memory, beta float64, tensorC *memory.Memory) error {
+	if err := handle.lockActive(); err != nil {
+		return err
+	}
+	defer handle.mu.Unlock()
+	if !handle.nativeOnly {
+		return fmt.Errorf("%w: asynchronous contraction requires a native-only handle", ErrCuTensorUnsupported)
+	}
+	if stream == nil {
+		return fmt.Errorf("stream cannot be nil")
+	}
+	if stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream device does not match cuTENSOR handle device")
+	}
+	if err := handle.validateContractionPlanExecution(plan, tensorA, tensorB, tensorC); err != nil {
+		return err
+	}
+	if !plan.native {
+		return errCuTensorUnsupported
+	}
+	return handle.runNative(func() error {
+		return executeNativeContractionPlanAsync(handle, stream, plan, alpha, tensorA, tensorB, beta, tensorC)
+	})
 }
 
 // Utility Functions

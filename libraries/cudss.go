@@ -80,11 +80,15 @@ type DSSConfig struct {
 	Symmetry       bool
 	Deterministic  bool
 	UseGPU         bool
-	// SkipDeterminant avoids host determinant calculation. Native CSR solves
-	// then use sparse host diagnostics instead of constructing a dense matrix.
+	// SkipDeterminant avoids host determinant elimination. Native CSR
+	// diagnostics use sparse storage instead of an unconditional dense matrix.
 	// GetDeterminant returns ErrDSSDeterminantUnavailable, and solution
 	// diagnostics report a NaN determinant.
 	SkipDeterminant bool
+	// SkipDiagnostics avoids host snapshots of native float64 matrix values.
+	// It requires SkipDeterminant and a strict native handle; only asynchronous
+	// solves are available. CSR structure validation still uses host transfers.
+	SkipDiagnostics bool
 }
 
 // DSSHandle serializes operations on one cuDSS solver. Do not copy it after use.
@@ -99,6 +103,8 @@ type DSSHandle struct {
 	rowOffsets        []int32
 	columnIndices     []int32
 	analyzedSymmetry  bool
+	analyzedView      dssNativeMatrixView
+	analyzedPattern   *dssNativeCSRPattern
 	factored          bool
 	destroyed         bool
 	matrix            *DSSMatrix
@@ -108,6 +114,7 @@ type DSSHandle struct {
 	nativeHandle      uintptr
 	nativeConfig      uintptr
 	nativeData        uintptr
+	nativeInfoReset   bool
 	native            bool
 	deviceID          int
 	strictNative      bool
@@ -132,15 +139,43 @@ type DSSMatrix struct {
 	symmetry     bool
 	nativeHandle uintptr
 	nativeType   int
+	nativeView   dssNativeMatrixView
+	nativeMixed  *dssNativeMixedCSR
 	native       bool
 	deviceID     int
 	destroyed    bool
 }
 
+type dssNativeMatrixView uint8
+
+const (
+	dssNativeFull dssNativeMatrixView = iota
+	dssNativeUpper
+	dssNativeLower
+	dssNativeMixed
+)
+
+type dssNativeCSRPattern struct {
+	rows    []int32
+	columns []int32
+	sources []int32
+}
+
 var errCUDSSUnsupported = errors.New("cudss native path unsupported for requested parameters")
 
-// ErrDSSNativeOperationUnsupported indicates that a strict native cuDSS handle
-// cannot execute an operation without a host fallback.
+// DSSDeviceExecutionError reports a nonzero cuDSS device execution status.
+// For SPD factorization, a positive Code is a 1-based reordered minor index.
+type DSSDeviceExecutionError struct {
+	Phase string
+	Code  int
+}
+
+func (err *DSSDeviceExecutionError) Error() string {
+	return fmt.Sprintf("cuDSS %s device execution failed (info=%d)", err.Phase, err.Code)
+}
+
+// ErrDSSNativeOperationUnsupported indicates that an operation or configuration
+// is unsupported by the requested native cuDSS execution path.
 var ErrDSSNativeOperationUnsupported = errors.New("native cuDSS operation is not supported")
 
 // ErrDSSMatrixInUse indicates that a cuDSS handle retains the matrix.
@@ -170,6 +205,9 @@ type DSSSolutionInfo struct {
 
 // CreateDSSHandle creates a new cuDSS solver handle
 func CreateDSSHandle(config DSSConfig) (*DSSHandle, error) {
+	if config.SkipDiagnostics {
+		return nil, fmt.Errorf("%w: skipping diagnostics requires a strict native handle", ErrDSSNativeOperationUnsupported)
+	}
 	if err := ensureCudaReady(); err != nil {
 		return nil, err
 	}
@@ -203,6 +241,9 @@ func CreateNativeDSSHandleOnDevice(config DSSConfig, deviceID int) (*DSSHandle, 
 		config.Symmetry != (config.Factorization == DSSFactorizationCholesky) {
 		return nil, fmt.Errorf("%w: requested solver configuration", ErrDSSNativeOperationUnsupported)
 	}
+	if config.SkipDiagnostics && !config.SkipDeterminant {
+		return nil, fmt.Errorf("%w: skipping diagnostics requires SkipDeterminant", ErrDSSNativeOperationUnsupported)
+	}
 	return createDSSHandleOnDevice(config, deviceID, true)
 }
 
@@ -235,6 +276,29 @@ func (handle *DSSHandle) Backend() LibraryImplementationMode {
 		return ImplementationModeNativeCUDA
 	}
 	return ImplementationModeValidatedGo
+}
+
+// SolveBackend reports the solver backend for the currently factored matrix.
+// Native Solve still performs host transfers and diagnostics.
+func (handle *DSSHandle) SolveBackend() (LibraryImplementationMode, error) {
+	if handle == nil {
+		return "", fmt.Errorf("nil cuDSS handle")
+	}
+	handle.mu.Lock()
+	defer handle.mu.Unlock()
+	if handle.destroyed {
+		return "", fmt.Errorf("cuDSS handle has been destroyed")
+	}
+	if !handle.factored || handle.matrix == nil {
+		return "", fmt.Errorf("matrix must be factored before solving")
+	}
+	if err := handle.validateNativeMatrix(handle.matrix); err != nil {
+		return "", err
+	}
+	if handle.native && handle.matrix.native {
+		return ImplementationModeNativeCUDA, nil
+	}
+	return ImplementationModeValidatedGo, nil
 }
 
 func createDeterministicDSSHandle(config DSSConfig) (*DSSHandle, error) {
@@ -419,6 +483,7 @@ func createDeterministicDSSMatrix(n, nnz int, rowPtr, colInd, values *memory.Mem
 
 // Analyze performs symbolic analysis and records the CSR structure.
 // A successful analysis invalidates any previous factorization.
+// In symmetric CSR, lower entries take precedence over paired upper entries.
 func (handle *DSSHandle) Analyze(matrix *DSSMatrix) error {
 	if handle == nil || matrix == nil {
 		return fmt.Errorf("handle and matrix cannot be nil")
@@ -449,14 +514,42 @@ func (handle *DSSHandle) Analyze(matrix *DSSMatrix) error {
 	if err != nil {
 		return err
 	}
+	view := dssNativeFull
+	var pattern *dssNativeCSRPattern
+	if handle.native && matrix.native && matrix.symmetry {
+		view = dssSymmetricNativeView(offsets, columns)
+		if view == dssNativeMixed || matrix.nativeValues != nil {
+			pattern = dssNormalizeSymmetricPattern(offsets, columns)
+		}
+	}
 	handle.analyzed = false
 	handle.factored = false
 	handle.dense = nil
 	handle.sparseDiagnostics = nil
 	handle.rowOffsets = nil
 	handle.columnIndices = nil
+	handle.analyzedPattern = nil
 	if handle.native && matrix.native {
-		pending, err := handle.runNativePhaseLocked(func() error { return analyzeNativeDSS(handle, matrix) })
+		pending, err := handle.runNativePhaseLocked(func() error {
+			if err := setNativeDSSMatrixView(matrix, view, pattern); err != nil {
+				return err
+			}
+			if view == dssNativeMixed {
+				if err := refreshNativeDSSValues(matrix); err != nil {
+					return err
+				}
+			}
+			if handle.nativeInfoReset {
+				if err := resetNativeDSSInfo(handle); err != nil {
+					return err
+				}
+				handle.nativeInfoReset = false
+			}
+			if err := analyzeNativeDSS(handle, matrix); err != nil {
+				return err
+			}
+			return checkNativeDSSInfo(handle, "analysis")
+		})
 		if pending {
 			handle.pendingMatrices = append(handle.pendingMatrices, matrix)
 			retained = false
@@ -476,6 +569,8 @@ func (handle *DSSHandle) Analyze(matrix *DSSMatrix) error {
 	handle.rowOffsets = offsets
 	handle.columnIndices = columns
 	handle.analyzedSymmetry = matrix.symmetry
+	handle.analyzedView = view
+	handle.analyzedPattern = pattern
 	handle.analyzed = true
 	return nil
 }
@@ -531,20 +626,29 @@ func (handle *DSSHandle) factorLocked(matrix *DSSMatrix) error {
 	if err := handle.validateAnalyzedMatrix(matrix); err != nil {
 		return err
 	}
+	if handle.config.SkipDiagnostics && (!handle.strictNative || !matrix.native || matrix.nativeValues != nil) {
+		return fmt.Errorf("%w: skipping diagnostics requires native float64 matrix values", ErrDSSNativeOperationUnsupported)
+	}
 	var dense []float64
 	var sparse *dssSparseDiagnostics
 	var err error
-	if handle.native && matrix.native && handle.config.SkipDeterminant {
-		sparse, err = newDSSSparseDiagnostics(matrix, handle.rowOffsets, handle.columnIndices)
-	} else {
-		dense, err = dssDenseFromMatrix(matrix)
+	if !handle.config.SkipDiagnostics {
+		if handle.native && matrix.native {
+			sparse, err = newDSSSparseDiagnostics(matrix, handle.rowOffsets, handle.columnIndices)
+		} else {
+			dense, err = dssDenseFromMatrix(matrix)
+		}
 	}
 	if err != nil {
 		return err
 	}
 	det := math.NaN()
 	if !handle.config.SkipDeterminant {
-		det, err = dssDeterminant(dense, matrix.n)
+		if sparse != nil {
+			det, err = sparse.determinant(matrix.n)
+		} else {
+			det, err = dssDeterminant(dense, matrix.n)
+		}
 		if err != nil {
 			return err
 		}
@@ -552,10 +656,22 @@ func (handle *DSSHandle) factorLocked(matrix *DSSMatrix) error {
 	if handle.native && matrix.native {
 		handle.factored = false
 		pending, err := handle.runNativePhaseLocked(func() error {
+			if err := setNativeDSSMatrixView(matrix, handle.analyzedView, handle.analyzedPattern); err != nil {
+				return err
+			}
+			if handle.nativeInfoReset {
+				if err := resetNativeDSSInfo(handle); err != nil {
+					return err
+				}
+				handle.nativeInfoReset = false
+			}
 			if err := refreshNativeDSSValues(matrix); err != nil {
 				return err
 			}
-			return factorNativeDSS(handle, matrix)
+			if err := factorNativeDSS(handle, matrix); err != nil {
+				return err
+			}
+			return checkNativeDSSInfo(handle, "factorization")
 		})
 		if pending {
 			handle.pendingMatrices = append(handle.pendingMatrices, matrix)
@@ -578,6 +694,78 @@ func (handle *DSSHandle) factorLocked(matrix *DSSMatrix) error {
 	return nil
 }
 
+func dssSymmetricNativeView(offsets, columns []int32) dssNativeMatrixView {
+	hasUpper, hasLower := false, false
+	for row := 0; row+1 < len(offsets); row++ {
+		for i := offsets[row]; i < offsets[row+1]; i++ {
+			col := int(columns[i])
+			hasUpper = hasUpper || col > row
+			hasLower = hasLower || col < row
+		}
+	}
+	if !hasLower {
+		if hasUpper {
+			return dssNativeUpper
+		}
+		return dssNativeFull
+	}
+	if !hasUpper {
+		return dssNativeLower
+	}
+	// The deterministic implementation visits lower entries last, so they
+	// override paired upper values when both are present.
+	lower := make(map[uint64]struct{})
+	for row := 0; row+1 < len(offsets); row++ {
+		for i := offsets[row]; i < offsets[row+1]; i++ {
+			col := int(columns[i])
+			if col < row {
+				lower[uint64(row)<<32|uint64(col)] = struct{}{}
+			}
+		}
+	}
+	for row := 0; row+1 < len(offsets); row++ {
+		for i := offsets[row]; i < offsets[row+1]; i++ {
+			col := int(columns[i])
+			if col > row {
+				if _, ok := lower[uint64(col)<<32|uint64(row)]; !ok {
+					return dssNativeMixed
+				}
+			}
+		}
+	}
+	return dssNativeLower
+}
+
+func dssNormalizeSymmetricPattern(offsets, columns []int32) *dssNativeCSRPattern {
+	rows := make([]map[int32]int32, len(offsets)-1)
+	for row := range rows {
+		for i := offsets[row]; i < offsets[row+1]; i++ {
+			r, c := int32(row), columns[i]
+			if c > r {
+				r, c = c, r
+			}
+			if rows[r] == nil {
+				rows[r] = make(map[int32]int32)
+			}
+			rows[r][c] = i
+		}
+	}
+	result := &dssNativeCSRPattern{rows: make([]int32, len(offsets))}
+	for row, entries := range rows {
+		cols := make([]int32, 0, len(entries))
+		for col := range entries {
+			cols = append(cols, col)
+		}
+		slices.Sort(cols)
+		for _, col := range cols {
+			result.columns = append(result.columns, col)
+			result.sources = append(result.sources, entries[col])
+		}
+		result.rows[row+1] = int32(len(result.columns))
+	}
+	return result
+}
+
 // Solve solves Ax = b using the last successful factorization. Call Refactor
 // after modifying matrix values.
 func (handle *DSSHandle) Solve(b, x *memory.Memory, nrhs int) (*DSSSolutionInfo, error) {
@@ -589,11 +777,270 @@ func (handle *DSSHandle) Solve(b, x *memory.Memory, nrhs int) (*DSSSolutionInfo,
 	return handle.solveLocked(b, x, nrhs)
 }
 
+// SolveAsync enqueues a native solve using column-major float64 device buffers.
+// It requires a strict native handle and a completed factorization. It returns
+// no host diagnostics. It does not revalidate CSR contents after factorization;
+// callers must not modify the matrix without reanalysis or refactorization.
+// Setup may block. Do not modify the matrix or buffers until the stream
+// completes. CUDA events order the solve on the default stream with the supplied
+// stream, so unrelated default-stream work can also be delayed. The handle
+// retains the stream and buffers until Synchronize, another handle operation,
+// or Destroy succeeds.
+// Call Synchronize even after an error, since work may have been submitted.
+// A stream synchronization alone does not report cuDSS device execution status.
+func (handle *DSSHandle) SolveAsync(stream *streams.NativeStream, b, x *memory.Memory, nrhs int) error {
+	return handle.solveAsync(stream, b, x, nrhs, 8)
+}
+
+// SolveAsyncFloat32 enqueues a native solve using exact-size, column-major
+// float32 device or managed buffers. It converts through temporary float64
+// device buffers using sm_70 PTX and shares SolveAsync's retention and error
+// recovery requirements. Setup can block. Concurrent submissions to the same
+// stream must be externally serialized while this method is enqueueing.
+func (handle *DSSHandle) SolveAsyncFloat32(stream *streams.NativeStream, b, x *memory.Memory, nrhs int) error {
+	return handle.solveAsync(stream, b, x, nrhs, 4)
+}
+
+// AnalyzeAsync enqueues native CSR symbolic analysis on an explicit stream.
+// It requires a strict native handle and returns before cuDSS analysis may finish.
+// Call Synchronize or a later handle operation to observe device status and
+// release the matrix retention.
+func (handle *DSSHandle) AnalyzeAsync(stream *streams.NativeStream, matrix *DSSMatrix) error {
+	if handle == nil || matrix == nil {
+		return fmt.Errorf("handle and matrix cannot be nil")
+	}
+	handle.mu.Lock()
+	defer handle.mu.Unlock()
+	if handle.hasPendingLocked() {
+		if err := handle.synchronizeLocked(); err != nil {
+			return err
+		}
+	}
+	if !handle.strictNative || !handle.native {
+		return fmt.Errorf("%w: asynchronous analysis requires a strict native handle", ErrDSSNativeOperationUnsupported)
+	}
+	if stream == nil || stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream must belong to the cuDSS handle device")
+	}
+	if err := matrix.retain(handle); err != nil {
+		return err
+	}
+	retained := true
+	defer func() {
+		if retained {
+			matrix.release(handle)
+		}
+	}()
+	if err := handle.validateNativeMatrix(matrix); err != nil {
+		return err
+	}
+	offsets, columns, err := readDSSCSRIndices(matrix)
+	if err != nil {
+		return err
+	}
+	view := dssNativeFull
+	var pattern *dssNativeCSRPattern
+	if matrix.symmetry {
+		view = dssSymmetricNativeView(offsets, columns)
+		if view == dssNativeMixed || matrix.nativeValues != nil {
+			pattern = dssNormalizeSymmetricPattern(offsets, columns)
+		}
+	}
+	if err := setNativeDSSMatrixViewAsync(matrix, view, pattern); err != nil {
+		return err
+	}
+	if view == dssNativeMixed {
+		if err := refreshNativeDSSValues(matrix); err != nil {
+			return err
+		}
+	}
+	if err := analyzeNativeDSSAsync(handle, stream, matrix); err != nil {
+		return err
+	}
+	previous := handle.matrix
+	handle.analyzed = false
+	handle.factored = false
+	handle.dense = nil
+	handle.sparseDiagnostics = nil
+	handle.n = matrix.n
+	handle.nnz = matrix.nnz
+	handle.matrix = matrix
+	retained = false
+	if previous != nil {
+		previous.release(handle)
+	}
+	handle.rowOffsets = offsets
+	handle.columnIndices = columns
+	handle.analyzedSymmetry = matrix.symmetry
+	handle.analyzedView = view
+	handle.analyzedPattern = pattern
+	handle.analyzed = true
+	return nil
+}
+
+// FactorAsync enqueues native CSR factorization on an explicit stream.
+// RefactorAsync updates numerical values through the same async lifecycle.
+// Both require strict native handles and completed analysis; caller-owned
+// matrix buffers must remain unchanged until Synchronize succeeds.
+func (handle *DSSHandle) FactorAsync(stream *streams.NativeStream, matrix *DSSMatrix) error {
+	return handle.factorAsyncLocked(stream, matrix, false)
+}
+
+func (handle *DSSHandle) RefactorAsync(stream *streams.NativeStream, matrix *DSSMatrix) error {
+	if handle == nil {
+		return fmt.Errorf("nil cuDSS handle")
+	}
+	return handle.factorAsyncLocked(stream, matrix, true)
+}
+
+func (handle *DSSHandle) factorAsyncLocked(stream *streams.NativeStream, matrix *DSSMatrix, refactor bool) error {
+	if handle == nil || matrix == nil {
+		return fmt.Errorf("handle and matrix cannot be nil")
+	}
+	handle.mu.Lock()
+	defer handle.mu.Unlock()
+	if handle.hasPendingLocked() {
+		if err := handle.synchronizeLocked(); err != nil {
+			return err
+		}
+	}
+	if !handle.strictNative || !handle.native {
+		return fmt.Errorf("%w: asynchronous factorization requires a strict native handle", ErrDSSNativeOperationUnsupported)
+	}
+	if stream == nil || stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream must belong to the cuDSS handle device")
+	}
+	if refactor {
+		if !handle.factored {
+			return fmt.Errorf("matrix must be initially factored before refactoring")
+		}
+	} else if !handle.analyzed {
+		return fmt.Errorf("matrix must be analyzed before factorization")
+	}
+	if err := matrix.retain(handle); err != nil {
+		return err
+	}
+	retained := true
+	defer func() {
+		if retained {
+			matrix.release(handle)
+		}
+	}()
+	if err := handle.validateAnalyzedMatrix(matrix); err != nil {
+		return err
+	}
+	if handle.config.SkipDiagnostics && (!handle.strictNative || !matrix.native || matrix.nativeValues != nil) {
+		return fmt.Errorf("%w: skipping diagnostics requires native float64 matrix values", ErrDSSNativeOperationUnsupported)
+	}
+	var sparse *dssSparseDiagnostics
+	var dense []float64
+	var det = math.NaN()
+	var err error
+	if !handle.config.SkipDiagnostics {
+		if matrix.native {
+			sparse, err = newDSSSparseDiagnostics(matrix, handle.rowOffsets, handle.columnIndices)
+		} else {
+			dense, err = dssDenseFromMatrix(matrix)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !handle.config.SkipDeterminant {
+		if sparse != nil {
+			det, err = sparse.determinant(matrix.n)
+		} else {
+			det, err = dssDeterminant(dense, matrix.n)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := setNativeDSSMatrixViewAsync(matrix, handle.analyzedView, handle.analyzedPattern); err != nil {
+		return err
+	}
+	if err := refreshNativeDSSValues(matrix); err != nil {
+		return err
+	}
+	if err := factorNativeDSSAsync(handle, stream, matrix); err != nil {
+		return err
+	}
+	previous := handle.matrix
+	handle.matrix = matrix
+	retained = false
+	if previous != nil {
+		previous.release(handle)
+	}
+	handle.dense = dense
+	handle.sparseDiagnostics = sparse
+	handle.det = det
+	handle.factored = false
+	return nil
+}
+
+func (handle *DSSHandle) solveAsync(stream *streams.NativeStream, b, x *memory.Memory, nrhs, width int) error {
+	if handle == nil {
+		return fmt.Errorf("nil cuDSS handle")
+	}
+	handle.mu.Lock()
+	defer handle.mu.Unlock()
+	if handle.hasPendingLocked() {
+		if err := handle.synchronizeLocked(); err != nil {
+			return err
+		}
+	}
+	if !handle.strictNative || !handle.native {
+		return fmt.Errorf("%w: asynchronous solve requires a strict native handle", ErrDSSNativeOperationUnsupported)
+	}
+	if stream == nil || stream.DeviceID() != handle.deviceID {
+		return fmt.Errorf("stream must belong to the cuDSS handle device")
+	}
+	if err := handle.validateSolveState(b, x, nrhs); err != nil {
+		return err
+	}
+	if err := handle.validateNativeMatrix(handle.matrix); err != nil {
+		return err
+	}
+	retained, err := retainLibraryBuffers(b, x)
+	if err != nil {
+		return err
+	}
+	streamRetention, err := stream.Retain()
+	if err != nil {
+		releaseLibraryBuffers(retained)
+		return err
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			releaseLibraryBuffers(retained)
+			streamRetention.Release()
+		}
+	}()
+	for _, buffer := range []*memory.Memory{b, x} {
+		if err := validateDSSNativeBuffer(buffer, handle.deviceID); err != nil {
+			return err
+		}
+		if buffer.Size() != int64(handle.n*nrhs)*int64(width) {
+			return fmt.Errorf("asynchronous cuDSS solve requires exactly n*nrhs %d-byte elements per buffer", width)
+		}
+	}
+	for _, input := range []*memory.Memory{b, handle.matrix.rowPtr, handle.matrix.colInd, handle.matrix.values, handle.matrix.nativeValues} {
+		if input != nil && x.Ptr() == input.Ptr() {
+			return fmt.Errorf("cuDSS output cannot alias the right-hand side or matrix")
+		}
+	}
+	return solveNativeDSSAsync(handle, stream, b, x, nrhs, width, retained, streamRetention, &transferred)
+}
+
 func (handle *DSSHandle) solveLocked(b, x *memory.Memory, nrhs int) (*DSSSolutionInfo, error) {
 	if handle.hasPendingLocked() {
 		if err := handle.synchronizeLocked(); err != nil {
 			return nil, err
 		}
+	}
+	if handle.config.SkipDiagnostics {
+		return nil, fmt.Errorf("%w: use SolveAsync or SolveAsyncFloat32 when diagnostics are disabled", ErrDSSNativeOperationUnsupported)
 	}
 	if err := handle.validateSolve(b, x, nrhs); err != nil {
 		return nil, err
@@ -668,6 +1115,13 @@ func (handle *DSSHandle) solveLocked(b, x *memory.Memory, nrhs int) (*DSSSolutio
 }
 
 func (handle *DSSHandle) validateSolve(b, x *memory.Memory, nrhs int) error {
+	if err := handle.validateSolveState(b, x, nrhs); err != nil {
+		return err
+	}
+	return handle.validateAnalyzedMatrix(handle.matrix)
+}
+
+func (handle *DSSHandle) validateSolveState(b, x *memory.Memory, nrhs int) error {
 	if handle == nil || !handle.factored {
 		return fmt.Errorf("matrix must be factored before solving")
 	}
@@ -680,7 +1134,7 @@ func (handle *DSSHandle) validateSolve(b, x *memory.Memory, nrhs int) error {
 	if handle.matrix == nil {
 		return fmt.Errorf("factored matrix is unavailable")
 	}
-	return handle.validateAnalyzedMatrix(handle.matrix)
+	return nil
 }
 
 // SolveMultiple solves multiple right-hand sides and returns diagnostics for each.
@@ -694,6 +1148,9 @@ func (handle *DSSHandle) SolveMultiple(B, X *memory.Memory, nrhs int) ([]*DSSSol
 		if err := handle.synchronizeLocked(); err != nil {
 			return nil, err
 		}
+	}
+	if handle.config.SkipDiagnostics {
+		return nil, fmt.Errorf("%w: use SolveAsync or SolveAsyncFloat32 when diagnostics are disabled", ErrDSSNativeOperationUnsupported)
 	}
 	if err := handle.validateSolve(B, X, nrhs); err != nil {
 		return nil, err
@@ -859,6 +1316,7 @@ func (handle *DSSHandle) Destroy() error {
 	handle.analyzed = false
 	handle.rowOffsets = nil
 	handle.columnIndices = nil
+	handle.analyzedPattern = nil
 	if handle.matrix != nil {
 		handle.matrix.release(handle)
 	}

@@ -16,11 +16,153 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"unsafe"
 
 	"github.com/stitch1968/gocuda/internal"
+	"github.com/stitch1968/gocuda/kernels"
 	"github.com/stitch1968/gocuda/memory"
+	"github.com/stitch1968/gocuda/streams"
 )
+
+const cudssConvertPTX = `
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry dss_f32_to_f64(.param .u64 src, .param .u64 dst, .param .u64 count) {
+    .reg .pred %p;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<11>;
+    .reg .f32 %f;
+    .reg .f64 %d;
+    ld.param.u64 %rd1, [src];
+    ld.param.u64 %rd2, [dst];
+    ld.param.u64 %rd3, [count];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd4, %r1, %r2;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd4, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r4, %r2;
+LOOP32:
+    setp.ge.u64 %p, %rd4, %rd3;
+    @%p bra DONE32;
+    mul.lo.u64 %rd7, %rd4, 4;
+    add.u64 %rd8, %rd1, %rd7;
+    ld.global.f32 %f, [%rd8];
+    cvt.f64.f32 %d, %f;
+    mul.lo.u64 %rd9, %rd4, 8;
+    add.u64 %rd10, %rd2, %rd9;
+    st.global.f64 [%rd10], %d;
+    add.u64 %rd4, %rd4, %rd6;
+    bra LOOP32;
+DONE32:
+    ret;
+}
+.visible .entry dss_f64_to_f32(.param .u64 src, .param .u64 dst, .param .u64 count) {
+    .reg .pred %p;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<11>;
+    .reg .f32 %f;
+    .reg .f64 %d;
+    ld.param.u64 %rd1, [src];
+    ld.param.u64 %rd2, [dst];
+    ld.param.u64 %rd3, [count];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd4, %r1, %r2;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd4, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r4, %r2;
+LOOP64:
+    setp.ge.u64 %p, %rd4, %rd3;
+    @%p bra DONE64;
+    mul.lo.u64 %rd7, %rd4, 8;
+    add.u64 %rd8, %rd1, %rd7;
+    ld.global.f64 %d, [%rd8];
+    cvt.rn.f32.f64 %f, %d;
+    mul.lo.u64 %rd9, %rd4, 4;
+    add.u64 %rd10, %rd2, %rd9;
+    st.global.f32 [%rd10], %f;
+    add.u64 %rd4, %rd4, %rd6;
+    bra LOOP64;
+DONE64:
+    ret;
+}
+.visible .entry dss_gather_f64(.param .u64 src, .param .u64 map, .param .u64 dst, .param .u64 count) {
+    .reg .pred %p;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<14>;
+    ld.param.u64 %rd1, [src];
+    ld.param.u64 %rd2, [map];
+    ld.param.u64 %rd3, [dst];
+    ld.param.u64 %rd4, [count];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %nctaid.x;
+    mul.wide.u32 %rd5, %r1, %r2;
+    cvt.u64.u32 %rd6, %r3;
+    add.u64 %rd5, %rd5, %rd6;
+    mul.wide.u32 %rd7, %r4, %r2;
+GATHER_LOOP:
+    setp.ge.u64 %p, %rd5, %rd4;
+    @%p bra GATHER_DONE;
+    mul.lo.u64 %rd8, %rd5, 4;
+    add.u64 %rd9, %rd2, %rd8;
+    ld.global.u32 %r5, [%rd9];
+    mul.wide.u32 %rd10, %r5, 8;
+    add.u64 %rd11, %rd1, %rd10;
+    ld.global.u64 %rd12, [%rd11];
+    mul.lo.u64 %rd8, %rd5, 8;
+    add.u64 %rd13, %rd3, %rd8;
+    st.global.u64 [%rd13], %rd12;
+    add.u64 %rd5, %rd5, %rd7;
+    bra GATHER_LOOP;
+GATHER_DONE:
+    ret;
+}
+`
+
+type dssNativeMixedCSR struct {
+	pattern *dssNativeCSRPattern
+	rows    *memory.Memory
+	columns *memory.Memory
+	sources *memory.Memory
+	values  *memory.Memory
+	stream  *streams.NativeStream
+	module  *kernels.NativeModule
+	gather  *kernels.NativeFunction
+}
+
+func (mixed *dssNativeMixedCSR) close() error {
+	if mixed.module != nil {
+		if err := mixed.module.Close(); err != nil {
+			return err
+		}
+		mixed.module = nil
+	}
+	if mixed.stream != nil {
+		if err := mixed.stream.Close(); err != nil {
+			return err
+		}
+		mixed.stream = nil
+	}
+	for _, buffer := range []**memory.Memory{&mixed.rows, &mixed.columns, &mixed.sources, &mixed.values} {
+		if *buffer != nil {
+			if err := (*buffer).Free(); err != nil {
+				return err
+			}
+			*buffer = nil
+		}
+	}
+	return nil
+}
 
 type cudssNativeBuffer struct {
 	mem    *memory.Memory
@@ -35,6 +177,7 @@ type cudssNativeSolveResources struct {
 	solutionMatrix C.cudssMatrix_t
 	b              *cudssNativeBuffer
 	x              *cudssNativeBuffer
+	module         *kernels.NativeModule
 }
 
 func (resources *cudssNativeSolveResources) cleanup() error {
@@ -55,6 +198,12 @@ func (resources *cudssNativeSolveResources) cleanup() error {
 	}
 	if len(errs) != 0 {
 		return errors.Join(errs...)
+	}
+	if resources.module != nil {
+		if err := resources.module.Close(); err != nil {
+			return err
+		}
+		resources.module = nil
 	}
 	if err := resources.b.release(); err != nil {
 		errs = append(errs, err)
@@ -141,7 +290,7 @@ func createNativeDSSMatrix(n, nnz int, rowPtr, colInd, values *memory.Memory, fo
 		return createDeterministicDSSMatrix(n, nnz, rowPtr, colInd, values, format, symmetry)
 	}
 
-	nativeValues, err := cudssPrepareFloat64Buffer(values, nnz)
+	nativeValues, err := cudssPrepareOutputBuffer(values, nnz)
 	if err != nil {
 		return nil, err
 	}
@@ -198,14 +347,115 @@ func createNativeDSSMatrix(n, nnz int, rowPtr, colInd, values *memory.Memory, fo
 }
 
 func refreshNativeDSSValues(matrix *DSSMatrix) error {
-	if matrix.nativeValues == nil {
+	source := matrix.values
+	if matrix.nativeValues != nil {
+		values, err := readDSSFloatValues(matrix.values, matrix.nnz)
+		if err != nil {
+			return err
+		}
+		if err := writeMathFloat64Memory(matrix.nativeValues, values); err != nil {
+			return err
+		}
+		source = matrix.nativeValues
+	}
+	if matrix.nativeMixed == nil {
 		return nil
 	}
-	values, err := readDSSFloatValues(matrix.values, matrix.nnz)
-	if err != nil {
-		return err
+	mixed := matrix.nativeMixed
+	count := len(mixed.pattern.sources)
+	blocks := (count + 255) / 256
+	if blocks > 65535 {
+		blocks = 65535
 	}
-	return writeMathFloat64Memory(matrix.nativeValues, values)
+	launchErr := mixed.gather.Launch(mixed.stream, kernels.Dim3{X: blocks, Y: 1, Z: 1}, kernels.Dim3{X: 256, Y: 1, Z: 1}, 0,
+		kernels.BufferArg(source, 0), kernels.BufferArg(mixed.sources, 0), kernels.BufferArg(mixed.values, 0), kernels.Uint64Arg(uint64(count)))
+	return errors.Join(launchErr, mixed.stream.Synchronize())
+}
+
+func setNativeDSSMatrixView(matrix *DSSMatrix, view dssNativeMatrixView, pattern *dssNativeCSRPattern) error {
+	if view == dssNativeMixed && pattern == nil {
+		return fmt.Errorf("missing normalized cuDSS CSR pattern")
+	}
+	if matrix.nativeHandle != 0 && matrix.nativeView == view &&
+		(view != dssNativeMixed || (matrix.nativeMixed != nil &&
+			slices.Equal(matrix.nativeMixed.pattern.rows, pattern.rows) &&
+			slices.Equal(matrix.nativeMixed.pattern.columns, pattern.columns) &&
+			slices.Equal(matrix.nativeMixed.pattern.sources, pattern.sources))) {
+		return nil
+	}
+	var nativeView C.cudssMatrixViewType_t
+	switch view {
+	case dssNativeFull:
+		nativeView = C.CUDSS_MVIEW_FULL
+	case dssNativeUpper:
+		nativeView = C.CUDSS_MVIEW_UPPER
+	case dssNativeLower:
+		nativeView = C.CUDSS_MVIEW_LOWER
+	case dssNativeMixed:
+		nativeView = C.CUDSS_MVIEW_LOWER
+	default:
+		return fmt.Errorf("invalid native cuDSS matrix view")
+	}
+	if matrix.nativeHandle != 0 {
+		if status := C.cudssMatrixDestroy(cudssMatrixFromUintptr(matrix.nativeHandle)); status != C.CUDSS_STATUS_SUCCESS {
+			return cudssError("cudssMatrixDestroy", status)
+		}
+		matrix.nativeHandle = 0
+	}
+	if matrix.nativeMixed != nil {
+		if err := matrix.nativeMixed.close(); err != nil {
+			return err
+		}
+		matrix.nativeMixed = nil
+	}
+	values := matrix.values
+	if matrix.nativeValues != nil {
+		values = matrix.nativeValues
+	}
+	rows, columns, nnz := matrix.rowPtr, matrix.colInd, matrix.nnz
+	if view == dssNativeMixed {
+		mixed := &dssNativeMixedCSR{pattern: pattern}
+		matrix.nativeMixed = mixed
+		var err error
+		if mixed.rows, err = memory.AllocDeviceOnlyOnDevice(int64(len(pattern.rows))*4, matrix.deviceID); err != nil {
+			return err
+		}
+		if mixed.columns, err = memory.AllocDeviceOnlyOnDevice(int64(len(pattern.columns))*4, matrix.deviceID); err != nil {
+			return err
+		}
+		if mixed.sources, err = memory.AllocDeviceOnlyOnDevice(int64(len(pattern.sources))*4, matrix.deviceID); err != nil {
+			return err
+		}
+		if mixed.values, err = memory.AllocDeviceOnlyOnDevice(int64(len(pattern.sources))*8, matrix.deviceID); err != nil {
+			return err
+		}
+		if err = writeInt32Memory(mixed.rows, pattern.rows, len(pattern.rows)); err != nil {
+			return err
+		}
+		if err = writeInt32Memory(mixed.columns, pattern.columns, len(pattern.columns)); err != nil {
+			return err
+		}
+		if err = writeInt32Memory(mixed.sources, pattern.sources, len(pattern.sources)); err != nil {
+			return err
+		}
+		if mixed.stream, err = streams.NewNativeStream(matrix.deviceID, streams.StreamNonBlocking); err != nil {
+			return err
+		}
+		if mixed.module, err = kernels.LoadPTX(matrix.deviceID, cudssConvertPTX); err != nil {
+			return err
+		}
+		if mixed.gather, err = mixed.module.Function("dss_gather_f64"); err != nil {
+			return err
+		}
+		rows, columns, values, nnz = mixed.rows, mixed.columns, mixed.values, len(pattern.columns)
+	}
+	var descriptor C.cudssMatrix_t
+	if status := C.cudssMatrixCreateCsr(&descriptor, C.int64_t(matrix.n), C.int64_t(matrix.n), C.int64_t(nnz), rows.Ptr(), nil, columns.Ptr(), values.Ptr(), C.CUDA_R_32I, C.CUDA_R_64F, C.cudssMatrixType_t(matrix.nativeType), nativeView, C.CUDSS_BASE_ZERO); status != C.CUDSS_STATUS_SUCCESS {
+		return cudssError("cudssMatrixCreateCsr", status)
+	}
+	matrix.nativeHandle = cudssMatrixToUintptr(descriptor)
+	matrix.nativeView = view
+	return nil
 }
 
 func analyzeNativeDSS(handle *DSSHandle, matrix *DSSMatrix) error {
@@ -244,6 +494,147 @@ func factorNativeDSS(handle *DSSHandle, matrix *DSSMatrix) error {
 	return nil
 }
 
+func setNativeDSSMatrixViewAsync(matrix *DSSMatrix, view dssNativeMatrixView, pattern *dssNativeCSRPattern) error {
+	return setNativeDSSMatrixView(matrix, view, pattern)
+}
+
+func executeNativeDSSPhaseAsync(handle *DSSHandle, stream *streams.NativeStream, matrix *DSSMatrix, phase int, phaseName string) error {
+	if matrix.format != DSSMatrixFormatCSR {
+		return errCUDSSUnsupported
+	}
+	streamRetention, err := stream.Retain()
+	if err != nil {
+		return err
+	}
+	if handle.nativeInfoReset {
+		if err := resetNativeDSSInfo(handle); err != nil {
+			streamRetention.Release()
+			return err
+		}
+		handle.nativeInfoReset = false
+	}
+	var ready, done C.cudaEvent_t
+	executed := false
+	pending := dssPendingOperation{
+		synchronize: func() error {
+			if err := internal.CudaDefaultStreamSynchronizeOnDevice(handle.deviceID); err != nil {
+				return err
+			}
+			return stream.Synchronize()
+		},
+		check: func() error {
+			if !executed {
+				return nil
+			}
+			if err := checkNativeDSSInfo(handle, phaseName); err != nil {
+				return err
+			}
+			if phaseName == "factorization" {
+				handle.factored = true
+			}
+			return nil
+		},
+		cleanup: func() error {
+			if ready != nil {
+				if status := C.cudaEventDestroy(ready); status != C.cudaSuccess {
+					return fmt.Errorf("cudaEventDestroy(ready): %s", C.GoString(C.cudaGetErrorString(status)))
+				}
+				ready = nil
+			}
+			if done != nil {
+				if status := C.cudaEventDestroy(done); status != C.cudaSuccess {
+					return fmt.Errorf("cudaEventDestroy(done): %s", C.GoString(C.cudaGetErrorString(status)))
+				}
+				done = nil
+			}
+			streamRetention.Release()
+			return nil
+		},
+	}
+	err = stream.WithNativeHandle(func(nativeStream unsafe.Pointer) error {
+		if status := C.cudaEventCreateWithFlags(&ready, C.cudaEventDisableTiming); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventCreate(ready): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaEventCreateWithFlags(&done, C.cudaEventDisableTiming); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventCreate(done): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaEventRecord(ready, C.cudaStream_t(nativeStream)); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventRecord(ready): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaStreamWaitEvent(nil, ready, 0); status != C.cudaSuccess {
+			return fmt.Errorf("cudaStreamWaitEvent(default): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudssExecute(
+			cudssHandleFromUintptr(handle.nativeHandle),
+			C.int(phase),
+			cudssConfigFromUintptr(handle.nativeConfig),
+			cudssDataFromUintptr(handle.nativeData),
+			cudssMatrixFromUintptr(matrix.nativeHandle),
+			nil,
+			nil,
+		); status != C.CUDSS_STATUS_SUCCESS {
+			return cudssError("cudssExecute("+phaseName+")", status)
+		}
+		executed = true
+		if status := C.cudaEventRecord(done, nil); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventRecord(done): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaStreamWaitEvent(C.cudaStream_t(nativeStream), done, 0); status != C.cudaSuccess {
+			return fmt.Errorf("cudaStreamWaitEvent("+phaseName+"): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		handle.pendingOperations = append(handle.pendingOperations, pending)
+		return nil
+	})
+	if err != nil {
+		streamRetention.Release()
+		if ready != nil {
+			C.cudaEventDestroy(ready)
+			ready = nil
+		}
+		if done != nil {
+			C.cudaEventDestroy(done)
+			done = nil
+		}
+		return err
+	}
+	return nil
+}
+
+func analyzeNativeDSSAsync(handle *DSSHandle, stream *streams.NativeStream, matrix *DSSMatrix) error {
+	return executeNativeDSSPhaseAsync(handle, stream, matrix, C.CUDSS_PHASE_ANALYSIS, "analysis")
+}
+
+func factorNativeDSSAsync(handle *DSSHandle, stream *streams.NativeStream, matrix *DSSMatrix) error {
+	return executeNativeDSSPhaseAsync(handle, stream, matrix, C.CUDSS_PHASE_FACTORIZATION, "factorization")
+}
+
+func resetNativeDSSInfo(handle *DSSHandle) error {
+	return setNativeDSSInfo(handle, 0)
+}
+
+func setNativeDSSInfo(handle *DSSHandle, code int) error {
+	info := C.int(code)
+	if status := C.cudssDataSet(cudssHandleFromUintptr(handle.nativeHandle), cudssDataFromUintptr(handle.nativeData), C.CUDSS_DATA_INFO, unsafe.Pointer(&info), C.size_t(unsafe.Sizeof(info))); status != C.CUDSS_STATUS_SUCCESS {
+		return cudssError("cudssDataSet(info)", status)
+	}
+	return nil
+}
+
+func checkNativeDSSInfo(handle *DSSHandle, phase string) error {
+	var info C.int
+	if status := C.cudssDataGet(cudssHandleFromUintptr(handle.nativeHandle), cudssDataFromUintptr(handle.nativeData), C.CUDSS_DATA_INFO, unsafe.Pointer(&info), C.size_t(unsafe.Sizeof(info)), nil); status != C.CUDSS_STATUS_SUCCESS {
+		handle.factored = false
+		handle.nativeInfoReset = true
+		return cudssError("cudssDataGet(info)", status)
+	}
+	if info != 0 {
+		handle.factored = false
+		handle.nativeInfoReset = true
+		return &DSSDeviceExecutionError{Phase: phase, Code: int(info)}
+	}
+	return nil
+}
+
 func solveNativeDSS(handle *DSSHandle, b, x *memory.Memory, nrhs int, retained []*memory.Retention) (info *DSSSolutionInfo, deferred bool, err error) {
 	if handle.matrix == nil || !handle.matrix.native {
 		return nil, false, errCUDSSUnsupported
@@ -268,7 +659,7 @@ func solveNativeDSS(handle *DSSHandle, b, x *memory.Memory, nrhs int, retained [
 	if err != nil {
 		return nil, false, err
 	}
-	resources.x, err = cudssPrepareFloat64Buffer(x, elementCount)
+	resources.x, err = cudssPrepareOutputBuffer(x, elementCount)
 	if err != nil {
 		return nil, false, err
 	}
@@ -300,6 +691,9 @@ func solveNativeDSS(handle *DSSHandle, b, x *memory.Memory, nrhs int, retained [
 	if executeErr != nil {
 		return nil, false, executeErr
 	}
+	if err := checkNativeDSSInfo(handle, "solve"); err != nil {
+		return nil, false, err
+	}
 
 	xValues, err := readMathFloat64Memory(resources.x.mem, elementCount)
 	if err != nil {
@@ -323,6 +717,129 @@ func solveNativeDSS(handle *DSSHandle, b, x *memory.Memory, nrhs int, retained [
 		info = mergeDSSDiagnostics(info, current)
 	}
 	return info, false, nil
+}
+
+func solveNativeDSSAsync(handle *DSSHandle, stream *streams.NativeStream, b, x *memory.Memory, nrhs, width int, retained []*memory.Retention, streamRetention *streams.NativeStreamRetention, transferred *bool) error {
+	resources := &cudssNativeSolveResources{}
+	var ready, done C.cudaEvent_t
+	executed := false
+	handle.pendingOperations = append(handle.pendingOperations, dssPendingOperation{
+		synchronize: func() error {
+			if err := internal.CudaDefaultStreamSynchronizeOnDevice(handle.deviceID); err != nil {
+				return err
+			}
+			return stream.Synchronize()
+		},
+		check: func() error {
+			if !executed {
+				return nil
+			}
+			return checkNativeDSSInfo(handle, "solve")
+		},
+		retentions:      retained,
+		streamRetention: streamRetention,
+		cleanup: func() error {
+			if ready != nil {
+				if status := C.cudaEventDestroy(ready); status != C.cudaSuccess {
+					return fmt.Errorf("cudaEventDestroy(ready): %s", C.GoString(C.cudaGetErrorString(status)))
+				}
+				ready = nil
+			}
+			if done != nil {
+				if status := C.cudaEventDestroy(done); status != C.cudaSuccess {
+					return fmt.Errorf("cudaEventDestroy(done): %s", C.GoString(C.cudaGetErrorString(status)))
+				}
+				done = nil
+			}
+			return resources.cleanup()
+		},
+	})
+	*transferred = true
+	var toFloat32 *kernels.NativeFunction
+	var grid kernels.Dim3
+	block := kernels.Dim3{X: 256, Y: 1, Z: 1}
+	if width == 4 {
+		length := handle.n * nrhs
+		nativeB, err := memory.AllocDeviceOnlyOnDevice(int64(length)*8, handle.deviceID)
+		if err != nil {
+			return err
+		}
+		resources.b = &cudssNativeBuffer{mem: nativeB, owns: true}
+		nativeX, err := memory.AllocDeviceOnlyOnDevice(int64(length)*8, handle.deviceID)
+		if err != nil {
+			return err
+		}
+		resources.x = &cudssNativeBuffer{mem: nativeX, target: x, owns: true}
+		resources.module, err = kernels.LoadPTX(handle.deviceID, cudssConvertPTX)
+		if err != nil {
+			return err
+		}
+		toFloat64, err := resources.module.Function("dss_f32_to_f64")
+		if err != nil {
+			return err
+		}
+		toFloat32, err = resources.module.Function("dss_f64_to_f32")
+		if err != nil {
+			return err
+		}
+		blocks := (length + 255) / 256
+		if blocks > 65535 {
+			blocks = 65535
+		}
+		grid = kernels.Dim3{X: blocks, Y: 1, Z: 1}
+		if err := toFloat64.Launch(stream, grid, block, 0, kernels.BufferArg(b, 0), kernels.BufferArg(nativeB, 0), kernels.Uint64Arg(uint64(length))); err != nil {
+			return err
+		}
+		b, x = nativeB, nativeX
+	}
+	err := stream.WithNativeHandle(func(nativeStream unsafe.Pointer) error {
+		var err error
+		resources.rhsMatrix, err = createNativeDSSDenseMatrix(handle.n, nrhs, b)
+		if err != nil {
+			return err
+		}
+		resources.solutionMatrix, err = createNativeDSSDenseMatrix(handle.n, nrhs, x)
+		if err != nil {
+			return err
+		}
+		if status := C.cudaEventCreateWithFlags(&ready, C.cudaEventDisableTiming); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventCreate(ready): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaEventCreateWithFlags(&done, C.cudaEventDisableTiming); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventCreate(done): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaEventRecord(ready, C.cudaStream_t(nativeStream)); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventRecord(ready): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		// cuDSS data was analyzed on the default stream; switching streams after
+		// factorization did not preserve solve ordering on the tested version.
+		if status := C.cudaStreamWaitEvent(nil, ready, 0); status != C.cudaSuccess {
+			return fmt.Errorf("cudaStreamWaitEvent(default): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudssExecute(
+			cudssHandleFromUintptr(handle.nativeHandle),
+			C.int(C.CUDSS_PHASE_SOLVE),
+			cudssConfigFromUintptr(handle.nativeConfig),
+			cudssDataFromUintptr(handle.nativeData),
+			cudssMatrixFromUintptr(handle.matrix.nativeHandle),
+			resources.solutionMatrix,
+			resources.rhsMatrix,
+		); status != C.CUDSS_STATUS_SUCCESS {
+			return cudssError("cudssExecute(solve)", status)
+		}
+		executed = true
+		if status := C.cudaEventRecord(done, nil); status != C.cudaSuccess {
+			return fmt.Errorf("cudaEventRecord(done): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		if status := C.cudaStreamWaitEvent(C.cudaStream_t(nativeStream), done, 0); status != C.cudaSuccess {
+			return fmt.Errorf("cudaStreamWaitEvent(solve): %s", C.GoString(C.cudaGetErrorString(status)))
+		}
+		return nil
+	})
+	if err != nil || toFloat32 == nil {
+		return err
+	}
+	return toFloat32.Launch(stream, grid, block, 0, kernels.BufferArg(x, 0), kernels.BufferArg(resources.x.target, 0), kernels.Uint64Arg(uint64(handle.n*nrhs)))
 }
 
 func destroyNativeDSSHandle(handle *DSSHandle) error {
@@ -355,6 +872,12 @@ func destroyNativeDSSMatrix(matrix *DSSMatrix) error {
 			return cudssError("cudssMatrixDestroy", status)
 		}
 		matrix.nativeHandle = 0
+	}
+	if matrix.nativeMixed != nil {
+		if err := matrix.nativeMixed.close(); err != nil {
+			return err
+		}
+		matrix.nativeMixed = nil
 	}
 	if matrix.nativeValues != nil {
 		if err := matrix.nativeValues.Free(); err != nil {
@@ -409,6 +932,21 @@ func cudssPrepareFloat64Buffer(mem *memory.Memory, length int) (*cudssNativeBuff
 			return nil, err
 		}
 		return &cudssNativeBuffer{mem: mem, target: mem, values: values64, width: 8}, nil
+	default:
+		return nil, fmt.Errorf("unsupported cuDSS buffer size %d for %d elements", mem.Size(), length)
+	}
+}
+
+func cudssPrepareOutputBuffer(mem *memory.Memory, length int) (*cudssNativeBuffer, error) {
+	switch mem.Size() {
+	case int64(length) * 4:
+		nativeMem, err := memory.Alloc(int64(length) * 8)
+		if err != nil {
+			return nil, err
+		}
+		return &cudssNativeBuffer{mem: nativeMem, target: mem, width: 4, owns: true}, nil
+	case int64(length) * 8:
+		return &cudssNativeBuffer{mem: mem, target: mem, width: 8}, nil
 	default:
 		return nil, fmt.Errorf("unsupported cuDSS buffer size %d for %d elements", mem.Size(), length)
 	}

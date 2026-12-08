@@ -14,6 +14,17 @@ CUDA-tagged builds are intended for supported Windows and Linux CUDA
 configurations. macOS supports simulation only. The module targets Go 1.26 or
 later; CUDA toolkit and driver compatibility depends on the installed libraries.
 
+## Locally verified configuration
+
+| Platform | Go | CUDA toolkit | Driver | GPU | Validation |
+| --- | --- | --- | --- | --- | --- |
+| Windows amd64 (build 26300) | 1.27.4 | 13.2.51 | 617.42 | GeForce RTX 5090 (compute capability 12.0) | Simulation and CUDA-tagged full race suites, native smoke, and the focused Windows Compute Sanitizer gate |
+
+This records one tested configuration, not a general compatibility guarantee.
+Multi-GPU tests are skipped on this single-GPU system; Linux native builds and
+hosted CUDA CI have not been verified. The focused sanitizer gate excludes
+documented nvJPEG, nvJPEG2000 and cuDSS findings as detailed below.
+
 ## Implementation boundaries
 
 | Surface | Current behavior |
@@ -52,11 +63,25 @@ newer. The native smoke command fails if CUDA falls back to simulation;
 individual optional-library tests may still skip unavailable capabilities.
 The separately enabled `run_cuda_windows` job requires a self-hosted Windows
 x64 runner labelled `cuda`, `CUDA_PATH`, MinGW GCC, Visual Studio C++ build
-tools discoverable by `vswhere`, and the matching CUDA and vendor SDKs and
-DLLs. It runs the native smoke command, full CUDA suite with skip reporting,
-and required nvcc GPU launch test. The Windows job has been exercised locally,
-but has not yet been verified on a GitHub Actions self-hosted runner; it does not run
-Compute Sanitizer.
+tools discoverable by `vswhere`, Compute Sanitizer, and the matching CUDA and
+vendor SDKs and DLLs. It runs the native smoke command, full CUDA and Go race
+suites with skip reporting, a focused Compute Sanitizer gate and a required nvcc GPU
+launch test. The Windows commands have been exercised locally, but the job has
+not yet been verified on a GitHub Actions self-hosted runner. The sanitizer
+gate covers simple native operations, one hierarchical scan pipeline, float32
+division; float64 arithmetic, scalar multiplication, affine, clamp, fill, sequence
+sign transforms, SAXPY, sum, matching, extrema, inclusive/exclusive scans, selection, partition and sort; float32 scalar multiplication, affine, clamp, sign,
+fill and sequence; sum, extrema, matching, sort,
+selection, partition and sorted uint32 set operations, small float32 and float64 cuDSS asynchronous solve
+pipelines, selected strided cuTENSOR operations
+and an asynchronous cuTENSOR pipeline using memcheck, initcheck, synccheck and
+racecheck. Native nvJPEG RGB/BGR and optimized-Huffman encoding are covered by the first three tools
+only; racecheck reports warnings in nvJPEG's internal kernel. The larger cuDSS
+SPD test is also covered by the first three tools only: racecheck reports a
+factorization kernel hazard that also occurs in a direct cuDSS C API test.
+Selected native JPEG 2000 tests run under memcheck, synccheck and racecheck;
+encoder initcheck reports uninitialized accesses whose cause remains unverified.
+This is not full-suite sanitizer coverage.
 An independent opt-in `multi-gpu` job requires a self-hosted runner labelled
 `multi-gpu` with at least two peer-capable GPUs; missing devices fail that job
 instead of silently skipping the cross-device tests.

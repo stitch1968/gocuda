@@ -44,6 +44,30 @@ func newCuTensorNativeWork(handle *CuTensorHandle) *cuTensorNativeWork {
 	}
 }
 
+func newCuTensorStreamWork(handle *CuTensorHandle, stream *streams.NativeStream) (*cuTensorNativeWork, error) {
+	work := newCuTensorNativeWork(handle)
+	if stream != nil {
+		retention, err := stream.Retain()
+		if err != nil {
+			return nil, err
+		}
+		work.cleanup = append(work.cleanup, func() error {
+			retention.Release()
+			return nil
+		})
+		work.synchronize = stream.Synchronize
+	}
+	return work, nil
+}
+
+func (handle *CuTensorHandle) finishCuTensorSubmission(work *cuTensorNativeWork, stream *streams.NativeStream) error {
+	if stream != nil && work.needsSync {
+		handle.pending = work
+		return nil
+	}
+	return handle.finishNativeWork(work)
+}
+
 func trackCuTensorDescriptor(work *cuTensorNativeWork, desc C.cutensorTensorDescriptor_t) {
 	work.cleanup = append(work.cleanup, func() error {
 		if status := C.cutensorDestroyTensorDescriptor(desc); status != C.CUTENSOR_STATUS_SUCCESS {
@@ -147,7 +171,26 @@ func executeNativeTensorContraction(handle *CuTensorHandle, desc *ContractionDes
 	return executeNativeContractionPlanWithCleanup(handle, plan, desc.Alpha, tensorA, tensorB, desc.Beta, tensorC, true)
 }
 
-func executeNativeTensorElementwise(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descB *CuTensorDescriptor, tensorB *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha, beta, gamma float64, multiply bool) (err error) {
+func executeNativeTensorContractionAsync(handle *CuTensorHandle, stream *streams.NativeStream, desc *ContractionDescriptor, tensorA, tensorB, tensorC *memory.Memory) error {
+	if !cutensorNativeDescriptorsSupported(desc.TensorA, desc.TensorB, desc.TensorC) {
+		return errCuTensorUnsupported
+	}
+	plan, err := buildNativeContractionPlan(handle, desc.TensorA, desc.ModesA, desc.TensorB, desc.ModesB, desc.TensorC, desc.ModesC, desc.Algorithm)
+	if err != nil {
+		return err
+	}
+	return executeNativeContractionPlanOnStream(handle, stream, plan, desc.Alpha, tensorA, tensorB, desc.Beta, tensorC, true)
+}
+
+func executeNativeTensorElementwise(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descB *CuTensorDescriptor, tensorB *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha, beta, gamma float64, multiply bool) error {
+	return executeNativeTensorElementwiseOnStream(handle, nil, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, multiply)
+}
+
+func executeNativeTensorElementwiseAsync(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descB *CuTensorDescriptor, tensorB *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha, beta, gamma float64, multiply bool) error {
+	return executeNativeTensorElementwiseOnStream(handle, stream, descA, tensorA, descB, tensorB, descC, tensorC, alpha, beta, gamma, multiply)
+}
+
+func executeNativeTensorElementwiseOnStream(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descB *CuTensorDescriptor, tensorB *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, alpha, beta, gamma float64, multiply bool) (err error) {
 	if !cutensorNativeDescriptorsSupported(descA, descB, descC) {
 		return errCuTensorUnsupported
 	}
@@ -158,8 +201,11 @@ func executeNativeTensorElementwise(handle *CuTensorHandle, descA *CuTensorDescr
 	if err != nil {
 		return err
 	}
-	work := newCuTensorNativeWork(handle)
-	defer func() { err = errors.Join(err, handle.finishNativeWork(work)) }()
+	work, err := newCuTensorStreamWork(handle, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, handle.finishCuTensorSubmission(work, stream)) }()
 	if err := work.retain(tensorA, tensorB, tensorC); err != nil {
 		return err
 	}
@@ -230,53 +276,58 @@ func executeNativeTensorElementwise(handle *CuTensorHandle, descA *CuTensorDescr
 		return err
 	}
 
-	work.needsSync = true
-	switch descC.dataType {
-	case TensorFloat32:
-		alpha32 := float32(alpha)
-		beta32 := float32(beta)
-		gamma32 := float32(gamma)
-		if status := C.cutensorElementwiseTrinaryExecute(
-			cutensorHandleFromUintptr(handle.nativeHandle),
-			plan,
-			unsafe.Pointer(&alpha32),
-			tensorA.Ptr(),
-			unsafe.Pointer(&beta32),
-			tensorB.Ptr(),
-			unsafe.Pointer(&gamma32),
-			tensorC.Ptr(),
-			tensorC.Ptr(),
-			nil,
-		); status != C.CUTENSOR_STATUS_SUCCESS {
-			return cutensorError("cutensorElementwiseTrinaryExecute", status)
+	launch := func(nativeStream unsafe.Pointer) error {
+		work.needsSync = true
+		switch descC.dataType {
+		case TensorFloat32:
+			alpha32 := float32(alpha)
+			beta32 := float32(beta)
+			gamma32 := float32(gamma)
+			if status := C.cutensorElementwiseTrinaryExecute(
+				cutensorHandleFromUintptr(handle.nativeHandle),
+				plan,
+				unsafe.Pointer(&alpha32),
+				tensorA.Ptr(),
+				unsafe.Pointer(&beta32),
+				tensorB.Ptr(),
+				unsafe.Pointer(&gamma32),
+				tensorC.Ptr(),
+				tensorC.Ptr(),
+				C.cudaStream_t(nativeStream),
+			); status != C.CUTENSOR_STATUS_SUCCESS {
+				return cutensorError("cutensorElementwiseTrinaryExecute", status)
+			}
+		case TensorFloat64:
+			alpha64 := alpha
+			beta64 := beta
+			gamma64 := gamma
+			if status := C.cutensorElementwiseTrinaryExecute(
+				cutensorHandleFromUintptr(handle.nativeHandle),
+				plan,
+				unsafe.Pointer(&alpha64),
+				tensorA.Ptr(),
+				unsafe.Pointer(&beta64),
+				tensorB.Ptr(),
+				unsafe.Pointer(&gamma64),
+				tensorC.Ptr(),
+				tensorC.Ptr(),
+				C.cudaStream_t(nativeStream),
+			); status != C.CUTENSOR_STATUS_SUCCESS {
+				return cutensorError("cutensorElementwiseTrinaryExecute", status)
+			}
+		default:
+			_ = workspacePtr
+			return errCuTensorUnsupported
 		}
-	case TensorFloat64:
-		alpha64 := alpha
-		beta64 := beta
-		gamma64 := gamma
-		if status := C.cutensorElementwiseTrinaryExecute(
-			cutensorHandleFromUintptr(handle.nativeHandle),
-			plan,
-			unsafe.Pointer(&alpha64),
-			tensorA.Ptr(),
-			unsafe.Pointer(&beta64),
-			tensorB.Ptr(),
-			unsafe.Pointer(&gamma64),
-			tensorC.Ptr(),
-			tensorC.Ptr(),
-			nil,
-		); status != C.CUTENSOR_STATUS_SUCCESS {
-			return cutensorError("cutensorElementwiseTrinaryExecute", status)
-		}
-	default:
-		_ = workspacePtr
-		return errCuTensorUnsupported
+		return nil
 	}
-
-	return nil
+	if stream != nil {
+		return stream.WithNativeHandle(launch)
+	}
+	return launch(nil)
 }
 
-func executeNativeTensorNorm2(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, alpha, beta float64) (err error) {
+func executeNativeTensorNorm2(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, alpha, beta float64) (err error) {
 	if descA.dataType != TensorFloat32 && descA.dataType != TensorFloat64 {
 		return errCuTensorUnsupported
 	}
@@ -306,8 +357,11 @@ func executeNativeTensorNorm2(handle *CuTensorHandle, descA *CuTensorDescriptor,
 	if n <= 0 || groups <= 0 || outputCount <= 0 || stride <= 0 || uint64(n) > math.MaxInt32 || uint64(groups) > math.MaxInt32 || uint64(stride) > math.MaxInt32 || uint64(outputCount) > math.MaxInt32 {
 		return fmt.Errorf("%w: L2 dimensions exceed cuBLAS limits", ErrCuTensorUnsupported)
 	}
-	work := newCuTensorNativeWork(handle)
-	defer func() { err = errors.Join(err, handle.finishNativeWork(work)) }()
+	work, err := newCuTensorStreamWork(handle, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, handle.finishCuTensorSubmission(work, stream)) }()
 	if err := work.retain(tensorA, tensorC); err != nil {
 		return err
 	}
@@ -341,123 +395,140 @@ func executeNativeTensorNorm2(handle *CuTensorHandle, descA *CuTensorDescriptor,
 		}
 		return nil
 	})
-	if status := C.cublasSetPointerMode_v2(blas, C.CUBLAS_POINTER_MODE_DEVICE); status != C.CUBLAS_STATUS_SUCCESS {
-		return fmt.Errorf("cublasSetPointerMode(device): status %d", int(status))
-	}
-	work.needsSync = true
-	norm := func(inputPtr, resultPtr unsafe.Pointer, length, increment int) error {
-		switch descA.dataType {
-		case TensorFloat32:
-			if status := C.cublasSnrm2_v2(blas, C.int(length), (*C.float)(inputPtr), C.int(increment), (*C.float)(resultPtr)); status != C.CUBLAS_STATUS_SUCCESS {
-				return fmt.Errorf("cublasSnrm2: status %d", int(status))
+	launch := func(nativeStream unsafe.Pointer) error {
+		if status := C.cublasSetStream_v2(blas, C.cudaStream_t(nativeStream)); status != C.CUBLAS_STATUS_SUCCESS {
+			return fmt.Errorf("cublasSetStream: status %d", int(status))
+		}
+		if status := C.cublasSetPointerMode_v2(blas, C.CUBLAS_POINTER_MODE_DEVICE); status != C.CUBLAS_STATUS_SUCCESS {
+			return fmt.Errorf("cublasSetPointerMode(device): status %d", int(status))
+		}
+		work.needsSync = true
+		norm := func(inputPtr, resultPtr unsafe.Pointer, length, increment int) error {
+			switch descA.dataType {
+			case TensorFloat32:
+				if status := C.cublasSnrm2_v2(blas, C.int(length), (*C.float)(inputPtr), C.int(increment), (*C.float)(resultPtr)); status != C.CUBLAS_STATUS_SUCCESS {
+					return fmt.Errorf("cublasSnrm2: status %d", int(status))
+				}
+			case TensorFloat64:
+				if status := C.cublasDnrm2_v2(blas, C.int(length), (*C.double)(inputPtr), C.int(increment), (*C.double)(resultPtr)); status != C.CUBLAS_STATUS_SUCCESS {
+					return fmt.Errorf("cublasDnrm2: status %d", int(status))
+				}
 			}
-		case TensorFloat64:
-			if status := C.cublasDnrm2_v2(blas, C.int(length), (*C.double)(inputPtr), C.int(increment), (*C.double)(resultPtr)); status != C.CUBLAS_STATUS_SUCCESS {
-				return fmt.Errorf("cublasDnrm2: status %d", int(status))
+			return nil
+		}
+		coords := make([]int, len(descC.dimensions))
+		for out := 0; out < outputCount; out++ {
+			baseOffset := 0
+			if !full {
+				linear := out
+				for i := len(coords) - 1; i >= 0; i-- {
+					if packedOutput {
+						coords[i] = (out / (descC.strides[i] / size)) % descC.dimensions[i]
+					} else {
+						coords[i] = linear % descC.dimensions[i]
+						linear /= descC.dimensions[i]
+					}
+				}
+				outputMode := 0
+				for inputMode := range descA.dimensions {
+					if reduced[inputMode] {
+						continue
+					}
+					baseOffset += coords[outputMode] * descA.strides[inputMode]
+					outputMode++
+				}
+			}
+			resultPtr := unsafe.Add(scratch.Ptr(), out*size)
+			for group := 0; group < groups; group++ {
+				inputOffset, index := baseOffset, group
+				for _, mode := range reduceModes {
+					if mode != primary && !contiguousFull {
+						inputOffset += (index % descA.dimensions[mode]) * descA.strides[mode]
+						index /= descA.dimensions[mode]
+					}
+				}
+				groupResult := resultPtr
+				if partial != nil {
+					groupResult = unsafe.Add(partial.Ptr(), (out*groups+group)*size)
+				}
+				if err := norm(unsafe.Add(tensorA.Ptr(), inputOffset), groupResult, n, stride); err != nil {
+					return err
+				}
+			}
+			if partial != nil {
+				if err := norm(unsafe.Add(partial.Ptr(), out*groups*size), resultPtr, groups, 1); err != nil {
+					return err
+				}
+			}
+		}
+		if status := C.cublasSetPointerMode_v2(blas, C.CUBLAS_POINTER_MODE_HOST); status != C.CUBLAS_STATUS_SUCCESS {
+			return fmt.Errorf("cublasSetPointerMode(host): status %d", int(status))
+		}
+		betaIsZero := beta == 0
+		if descA.dataType == TensorFloat32 {
+			betaIsZero = float32(beta) == 0
+		}
+		steps := 1
+		if !packedOutput {
+			steps = outputCount
+		}
+		for out := 0; out < steps; out++ {
+			outputOffset, count := 0, outputCount
+			if !packedOutput {
+				count = 1
+				linear := out
+				for i := len(descC.dimensions) - 1; i >= 0; i-- {
+					outputOffset += (linear % descC.dimensions[i]) * descC.strides[i]
+					linear /= descC.dimensions[i]
+				}
+			}
+			outputPtr := unsafe.Add(tensorC.Ptr(), outputOffset)
+			resultPtr := unsafe.Add(scratch.Ptr(), out*size)
+			if betaIsZero {
+				if status := C.cudaMemsetAsync(outputPtr, 0, C.size_t(count)*C.size_t(size), C.cudaStream_t(nativeStream)); status != C.cudaSuccess {
+					return fmt.Errorf("cudaMemsetAsync: %s", C.GoString(C.cudaGetErrorString(status)))
+				}
+			}
+			switch descA.dataType {
+			case TensorFloat32:
+				alpha32, beta32 := C.float(alpha), C.float(beta)
+				if !betaIsZero {
+					if status := C.cublasSscal_v2(blas, C.int(count), &beta32, (*C.float)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
+						return fmt.Errorf("cublasSscal: status %d", int(status))
+					}
+				}
+				if status := C.cublasSaxpy_v2(blas, C.int(count), &alpha32, (*C.float)(resultPtr), 1, (*C.float)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
+					return fmt.Errorf("cublasSaxpy: status %d", int(status))
+				}
+			case TensorFloat64:
+				alpha64, beta64 := C.double(alpha), C.double(beta)
+				if !betaIsZero {
+					if status := C.cublasDscal_v2(blas, C.int(count), &beta64, (*C.double)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
+						return fmt.Errorf("cublasDscal: status %d", int(status))
+					}
+				}
+				if status := C.cublasDaxpy_v2(blas, C.int(count), &alpha64, (*C.double)(resultPtr), 1, (*C.double)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
+					return fmt.Errorf("cublasDaxpy: status %d", int(status))
+				}
 			}
 		}
 		return nil
 	}
-	coords := make([]int, len(descC.dimensions))
-	for out := 0; out < outputCount; out++ {
-		baseOffset := 0
-		if !full {
-			linear := out
-			for i := len(coords) - 1; i >= 0; i-- {
-				if packedOutput {
-					coords[i] = (out / (descC.strides[i] / size)) % descC.dimensions[i]
-				} else {
-					coords[i] = linear % descC.dimensions[i]
-					linear /= descC.dimensions[i]
-				}
-			}
-			outputMode := 0
-			for inputMode := range descA.dimensions {
-				if reduced[inputMode] {
-					continue
-				}
-				baseOffset += coords[outputMode] * descA.strides[inputMode]
-				outputMode++
-			}
-		}
-		resultPtr := unsafe.Add(scratch.Ptr(), out*size)
-		for group := 0; group < groups; group++ {
-			inputOffset, index := baseOffset, group
-			for _, mode := range reduceModes {
-				if mode != primary && !contiguousFull {
-					inputOffset += (index % descA.dimensions[mode]) * descA.strides[mode]
-					index /= descA.dimensions[mode]
-				}
-			}
-			groupResult := resultPtr
-			if partial != nil {
-				groupResult = unsafe.Add(partial.Ptr(), (out*groups+group)*size)
-			}
-			if err := norm(unsafe.Add(tensorA.Ptr(), inputOffset), groupResult, n, stride); err != nil {
-				return err
-			}
-		}
-		if partial != nil {
-			if err := norm(unsafe.Add(partial.Ptr(), out*groups*size), resultPtr, groups, 1); err != nil {
-				return err
-			}
-		}
+	if stream != nil {
+		return stream.WithNativeHandle(launch)
 	}
-	if status := C.cublasSetPointerMode_v2(blas, C.CUBLAS_POINTER_MODE_HOST); status != C.CUBLAS_STATUS_SUCCESS {
-		return fmt.Errorf("cublasSetPointerMode(host): status %d", int(status))
-	}
-	betaIsZero := beta == 0
-	if descA.dataType == TensorFloat32 {
-		betaIsZero = float32(beta) == 0
-	}
-	steps := 1
-	if !packedOutput {
-		steps = outputCount
-	}
-	for out := 0; out < steps; out++ {
-		outputOffset, count := 0, outputCount
-		if !packedOutput {
-			count = 1
-			linear := out
-			for i := len(descC.dimensions) - 1; i >= 0; i-- {
-				outputOffset += (linear % descC.dimensions[i]) * descC.strides[i]
-				linear /= descC.dimensions[i]
-			}
-		}
-		outputPtr := unsafe.Add(tensorC.Ptr(), outputOffset)
-		resultPtr := unsafe.Add(scratch.Ptr(), out*size)
-		if betaIsZero {
-			if status := C.cudaMemsetAsync(outputPtr, 0, C.size_t(count)*C.size_t(size), nil); status != C.cudaSuccess {
-				return fmt.Errorf("cudaMemsetAsync: %s", C.GoString(C.cudaGetErrorString(status)))
-			}
-		}
-		switch descA.dataType {
-		case TensorFloat32:
-			alpha32, beta32 := C.float(alpha), C.float(beta)
-			if !betaIsZero {
-				if status := C.cublasSscal_v2(blas, C.int(count), &beta32, (*C.float)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
-					return fmt.Errorf("cublasSscal: status %d", int(status))
-				}
-			}
-			if status := C.cublasSaxpy_v2(blas, C.int(count), &alpha32, (*C.float)(resultPtr), 1, (*C.float)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
-				return fmt.Errorf("cublasSaxpy: status %d", int(status))
-			}
-		case TensorFloat64:
-			alpha64, beta64 := C.double(alpha), C.double(beta)
-			if !betaIsZero {
-				if status := C.cublasDscal_v2(blas, C.int(count), &beta64, (*C.double)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
-					return fmt.Errorf("cublasDscal: status %d", int(status))
-				}
-			}
-			if status := C.cublasDaxpy_v2(blas, C.int(count), &alpha64, (*C.double)(resultPtr), 1, (*C.double)(outputPtr), 1); status != C.CUBLAS_STATUS_SUCCESS {
-				return fmt.Errorf("cublasDaxpy: status %d", int(status))
-			}
-		}
-	}
-	return nil
+	return launch(nil)
 }
 
-func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, reductionOp TensorReduction, alpha, beta float64) (err error) {
+func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, reductionOp TensorReduction, alpha, beta float64) error {
+	return executeNativeTensorReduceOnStream(handle, nil, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+}
+
+func executeNativeTensorReduceAsync(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, reductionOp TensorReduction, alpha, beta float64) error {
+	return executeNativeTensorReduceOnStream(handle, stream, descA, tensorA, descC, tensorC, reduceModes, reductionOp, alpha, beta)
+}
+
+func executeNativeTensorReduceOnStream(handle *CuTensorHandle, stream *streams.NativeStream, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, reduceModes []int, reductionOp TensorReduction, alpha, beta float64) (err error) {
 	if !cutensorNativeDescriptorsSupported(descA, descC) {
 		return errCuTensorUnsupported
 	}
@@ -465,7 +536,7 @@ func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor
 		return errCuTensorUnsupported
 	}
 	if handle.nativeOnly && reductionOp == TensorReduceNorm2 {
-		return executeNativeTensorNorm2(handle, descA, tensorA, descC, tensorC, reduceModes, alpha, beta)
+		return executeNativeTensorNorm2(handle, stream, descA, tensorA, descC, tensorC, reduceModes, alpha, beta)
 	}
 	computeDesc, err := cutensorComputeDescriptor(descA.dataType)
 	if err != nil {
@@ -493,8 +564,11 @@ func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor
 	if err != nil {
 		return err
 	}
-	work := newCuTensorNativeWork(handle)
-	defer func() { err = errors.Join(err, handle.finishNativeWork(work)) }()
+	work, err := newCuTensorStreamWork(handle, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, handle.finishCuTensorSubmission(work, stream)) }()
 	if err := work.retain(tensorA, tensorC); err != nil {
 		return err
 	}
@@ -561,47 +635,52 @@ func executeNativeTensorReduce(handle *CuTensorHandle, descA *CuTensorDescriptor
 		return err
 	}
 
-	work.needsSync = true
-	switch descA.dataType {
-	case TensorFloat32:
-		alpha32 := float32(alpha)
-		beta32 := float32(beta)
-		if status := C.cutensorReduce(
-			cutensorHandleFromUintptr(handle.nativeHandle),
-			plan,
-			unsafe.Pointer(&alpha32),
-			tensorA.Ptr(),
-			unsafe.Pointer(&beta32),
-			tensorC.Ptr(),
-			tensorC.Ptr(),
-			workspacePtr,
-			C.uint64_t(workspaceSize),
-			nil,
-		); status != C.CUTENSOR_STATUS_SUCCESS {
-			return cutensorError("cutensorReduce", status)
+	launch := func(nativeStream unsafe.Pointer) error {
+		work.needsSync = true
+		switch descA.dataType {
+		case TensorFloat32:
+			alpha32 := float32(alpha)
+			beta32 := float32(beta)
+			if status := C.cutensorReduce(
+				cutensorHandleFromUintptr(handle.nativeHandle),
+				plan,
+				unsafe.Pointer(&alpha32),
+				tensorA.Ptr(),
+				unsafe.Pointer(&beta32),
+				tensorC.Ptr(),
+				tensorC.Ptr(),
+				workspacePtr,
+				C.uint64_t(workspaceSize),
+				C.cudaStream_t(nativeStream),
+			); status != C.CUTENSOR_STATUS_SUCCESS {
+				return cutensorError("cutensorReduce", status)
+			}
+		case TensorFloat64:
+			alpha64 := alpha
+			beta64 := beta
+			if status := C.cutensorReduce(
+				cutensorHandleFromUintptr(handle.nativeHandle),
+				plan,
+				unsafe.Pointer(&alpha64),
+				tensorA.Ptr(),
+				unsafe.Pointer(&beta64),
+				tensorC.Ptr(),
+				tensorC.Ptr(),
+				workspacePtr,
+				C.uint64_t(workspaceSize),
+				C.cudaStream_t(nativeStream),
+			); status != C.CUTENSOR_STATUS_SUCCESS {
+				return cutensorError("cutensorReduce", status)
+			}
+		default:
+			return errCuTensorUnsupported
 		}
-	case TensorFloat64:
-		alpha64 := alpha
-		beta64 := beta
-		if status := C.cutensorReduce(
-			cutensorHandleFromUintptr(handle.nativeHandle),
-			plan,
-			unsafe.Pointer(&alpha64),
-			tensorA.Ptr(),
-			unsafe.Pointer(&beta64),
-			tensorC.Ptr(),
-			tensorC.Ptr(),
-			workspacePtr,
-			C.uint64_t(workspaceSize),
-			nil,
-		); status != C.CUTENSOR_STATUS_SUCCESS {
-			return cutensorError("cutensorReduce", status)
-		}
-	default:
-		return errCuTensorUnsupported
+		return nil
 	}
-
-	return nil
+	if stream != nil {
+		return stream.WithNativeHandle(launch)
+	}
+	return launch(nil)
 }
 
 func executeNativeTensorPermute(handle *CuTensorHandle, descA *CuTensorDescriptor, tensorA *memory.Memory, descC *CuTensorDescriptor, tensorC *memory.Memory, perm []int, alpha float64) error {
@@ -620,25 +699,11 @@ func executeNativeTensorPermuteOnStream(handle *CuTensorHandle, stream *streams.
 	if err != nil {
 		return err
 	}
-	work := newCuTensorNativeWork(handle)
-	if stream != nil {
-		retention, err := stream.Retain()
-		if err != nil {
-			return err
-		}
-		work.cleanup = append(work.cleanup, func() error {
-			retention.Release()
-			return nil
-		})
-		work.synchronize = stream.Synchronize
+	work, err := newCuTensorStreamWork(handle, stream)
+	if err != nil {
+		return err
 	}
-	defer func() {
-		if stream != nil && work.needsSync {
-			handle.pending = work
-		} else {
-			err = errors.Join(err, handle.finishNativeWork(work))
-		}
-	}()
+	defer func() { err = errors.Join(err, handle.finishCuTensorSubmission(work, stream)) }()
 	if err := work.retain(tensorA, tensorC); err != nil {
 		return err
 	}
@@ -731,21 +796,36 @@ func createNativeContractionPlan(handle *CuTensorHandle, descA *CuTensorDescript
 }
 
 func executeNativeContractionPlan(handle *CuTensorHandle, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory) error {
-	return executeNativeContractionPlanWithCleanup(handle, plan, alpha, tensorA, tensorB, beta, tensorC, false)
+	return executeNativeContractionPlanOnStream(handle, nil, plan, alpha, tensorA, tensorB, beta, tensorC, false)
 }
 
-func executeNativeContractionPlanWithCleanup(handle *CuTensorHandle, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory, temporary bool) (err error) {
+func executeNativeContractionPlanAsync(handle *CuTensorHandle, stream *streams.NativeStream, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory) error {
+	return executeNativeContractionPlanOnStream(handle, stream, plan, alpha, tensorA, tensorB, beta, tensorC, false)
+}
+
+func executeNativeContractionPlanWithCleanup(handle *CuTensorHandle, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory, temporary bool) error {
+	return executeNativeContractionPlanOnStream(handle, nil, plan, alpha, tensorA, tensorB, beta, tensorC, temporary)
+}
+
+func executeNativeContractionPlanOnStream(handle *CuTensorHandle, stream *streams.NativeStream, plan *TensorPlan, alpha float64, tensorA, tensorB *memory.Memory, beta float64, tensorC *memory.Memory, temporary bool) (err error) {
 	if handle == nil || !handle.native || handle.nativeHandle == 0 {
 		return errCuTensorUnsupported
 	}
 	if plan == nil || !plan.native || plan.nativeHandle == 0 {
 		return errCuTensorUnsupported
 	}
-	work := newCuTensorNativeWork(handle)
+	work, err := newCuTensorStreamWork(handle, stream)
+	if err != nil {
+		if temporary {
+			cleanup := &cuTensorNativeWork{cleanup: []func() error{func() error { return destroyNativeTensorPlan(plan) }}}
+			return errors.Join(err, handle.finishNativeWork(cleanup))
+		}
+		return err
+	}
 	if temporary {
 		work.cleanup = append(work.cleanup, func() error { return destroyNativeTensorPlan(plan) })
 	}
-	defer func() { err = errors.Join(err, handle.finishNativeWork(work)) }()
+	defer func() { err = errors.Join(err, handle.finishCuTensorSubmission(work, stream)) }()
 	if err := work.retain(tensorA, tensorB, tensorC); err != nil {
 		return err
 	}
@@ -764,49 +844,54 @@ func executeNativeContractionPlanWithCleanup(handle *CuTensorHandle, plan *Tenso
 		return err
 	}
 
-	work.needsSync = true
-	switch plan.descC.dataType {
-	case TensorFloat32:
-		alpha32 := float32(alpha)
-		beta32 := float32(beta)
-		if status := C.cutensorContract(
-			cutensorHandleFromUintptr(handle.nativeHandle),
-			cutensorPlanFromUintptr(plan.nativeHandle),
-			unsafe.Pointer(&alpha32),
-			tensorA.Ptr(),
-			tensorB.Ptr(),
-			unsafe.Pointer(&beta32),
-			tensorC.Ptr(),
-			tensorC.Ptr(),
-			workspacePtr,
-			C.uint64_t(plan.workspaceSize),
-			nil,
-		); status != C.CUTENSOR_STATUS_SUCCESS {
-			return cutensorError("cutensorContract", status)
+	launch := func(nativeStream unsafe.Pointer) error {
+		work.needsSync = true
+		switch plan.descC.dataType {
+		case TensorFloat32:
+			alpha32 := float32(alpha)
+			beta32 := float32(beta)
+			if status := C.cutensorContract(
+				cutensorHandleFromUintptr(handle.nativeHandle),
+				cutensorPlanFromUintptr(plan.nativeHandle),
+				unsafe.Pointer(&alpha32),
+				tensorA.Ptr(),
+				tensorB.Ptr(),
+				unsafe.Pointer(&beta32),
+				tensorC.Ptr(),
+				tensorC.Ptr(),
+				workspacePtr,
+				C.uint64_t(plan.workspaceSize),
+				C.cudaStream_t(nativeStream),
+			); status != C.CUTENSOR_STATUS_SUCCESS {
+				return cutensorError("cutensorContract", status)
+			}
+		case TensorFloat64:
+			alpha64 := alpha
+			beta64 := beta
+			if status := C.cutensorContract(
+				cutensorHandleFromUintptr(handle.nativeHandle),
+				cutensorPlanFromUintptr(plan.nativeHandle),
+				unsafe.Pointer(&alpha64),
+				tensorA.Ptr(),
+				tensorB.Ptr(),
+				unsafe.Pointer(&beta64),
+				tensorC.Ptr(),
+				tensorC.Ptr(),
+				workspacePtr,
+				C.uint64_t(plan.workspaceSize),
+				C.cudaStream_t(nativeStream),
+			); status != C.CUTENSOR_STATUS_SUCCESS {
+				return cutensorError("cutensorContract", status)
+			}
+		default:
+			return errCuTensorUnsupported
 		}
-	case TensorFloat64:
-		alpha64 := alpha
-		beta64 := beta
-		if status := C.cutensorContract(
-			cutensorHandleFromUintptr(handle.nativeHandle),
-			cutensorPlanFromUintptr(plan.nativeHandle),
-			unsafe.Pointer(&alpha64),
-			tensorA.Ptr(),
-			tensorB.Ptr(),
-			unsafe.Pointer(&beta64),
-			tensorC.Ptr(),
-			tensorC.Ptr(),
-			workspacePtr,
-			C.uint64_t(plan.workspaceSize),
-			nil,
-		); status != C.CUTENSOR_STATUS_SUCCESS {
-			return cutensorError("cutensorContract", status)
-		}
-	default:
-		return errCuTensorUnsupported
+		return nil
 	}
-
-	return nil
+	if stream != nil {
+		return stream.WithNativeHandle(launch)
+	}
+	return launch(nil)
 }
 
 func destroyNativeCuTensorHandle(handle *CuTensorHandle) error {

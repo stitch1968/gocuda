@@ -171,6 +171,23 @@ func TestCuTensorConcurrentPlanLifecycle(t *testing.T) {
 		plan = result.plan
 	}
 
+	backend, err := handle.ExecuteContractionPlanWithBackend(plan, 1, a, b, 0, c)
+	if err != nil || backend != ImplementationModeValidatedGo {
+		t.Fatalf("simulated contraction backend = %q, error = %v", backend, err)
+	}
+	backend, err = handle.TensorContractionWithBackend(1, a, desc, []int{0, 1}, b, desc, []int{1, 2}, 0, c, desc, []int{0, 2}, ContractionAlgoDefault)
+	if err != nil || backend != ImplementationModeValidatedGo {
+		t.Fatalf("simulated direct contraction backend = %q, error = %v", backend, err)
+	}
+	backend, err = handle.TensorContractionWithBackend(1, nil, desc, []int{0, 1}, b, desc, []int{1, 2}, 0, c, desc, []int{0, 2}, ContractionAlgoDefault)
+	if err == nil || backend != "" {
+		t.Fatalf("invalid direct contraction backend = %q, error = %v", backend, err)
+	}
+	backend, err = handle.ExecuteContractionPlanWithBackend(nil, 1, a, b, 0, c)
+	if err == nil || backend != "" {
+		t.Fatalf("invalid contraction backend = %q, error = %v", backend, err)
+	}
+
 	start := make(chan struct{})
 	errors := make(chan error, workers+1)
 	var wg sync.WaitGroup

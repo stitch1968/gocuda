@@ -232,3 +232,69 @@ func TestCuDSSUnavailableInertiaAndNonfiniteDiagnostics(t *testing.T) {
 		t.Fatalf("zero-system diagnostics = %+v, error = %v", info, err)
 	}
 }
+
+func TestCuDSSSparseDeterminant(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		n       int
+		offsets []int
+		columns []int
+		values  []float64
+		want    float64
+	}{
+		{
+			name:    "requires row pivot",
+			n:       2,
+			offsets: []int{0, 1, 3},
+			columns: []int{1, 0, 1},
+			values:  []float64{2, 3, 4},
+			want:    -6,
+		},
+		{
+			name:    "sparse",
+			n:       3,
+			offsets: []int{0, 2, 4, 6},
+			columns: []int{0, 1, 0, 1, 1, 2},
+			values:  []float64{4, 1, 1, 4, 1, 3},
+			want:    45,
+		},
+		{
+			name:    "fill-in",
+			n:       4,
+			offsets: []int{0, 3, 6, 9, 12},
+			columns: []int{0, 1, 3, 0, 1, 2, 1, 2, 3, 0, 2, 3},
+			values:  []float64{4, 1, 1, 1, 4, 1, 1, 4, 1, 1, 1, 4},
+			want:    192,
+		},
+		{
+			name:    "singular",
+			n:       2,
+			offsets: []int{0, 2, 4},
+			columns: []int{0, 1, 0, 1},
+			values:  []float64{1, 2, 2, 4},
+			want:    0,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := &dssSparseDiagnostics{
+				offsets: test.offsets,
+				columns: test.columns,
+				values:  test.values,
+			}
+			got, err := snapshot.determinant(test.n)
+			if err != nil || math.Abs(got-test.want) > 1e-12 {
+				t.Fatalf("determinant = %v, error = %v, want %v", got, err, test.want)
+			}
+			dense := make([]float64, test.n*test.n)
+			for row := range test.n {
+				for i := test.offsets[row]; i < test.offsets[row+1]; i++ {
+					dense[row*test.n+test.columns[i]] = test.values[i]
+				}
+			}
+			want, err := dssDeterminant(dense, test.n)
+			if err != nil || math.Abs(got-want) > 1e-12 {
+				t.Fatalf("sparse determinant = %v, dense determinant = %v, error = %v", got, want, err)
+			}
+		})
+	}
+}

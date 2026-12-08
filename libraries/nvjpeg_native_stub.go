@@ -24,7 +24,7 @@ func decodeNativeJpeg(decoder *JpegDecoderState, jpegData []byte, params JpegDec
 	return nil, 0, 0, fmt.Errorf("native nvJPEG backend requires a CUDA-tagged build")
 }
 
-func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width, height int, params JpegEncodeParams) ([]byte, error) {
+func encodeNativeJpeg(encoder *JpegEncoderState, imageData *memory.Memory, width, height int, params JpegEncodeParams, applyOptions bool) ([]byte, error) {
 	return nil, fmt.Errorf("native nvJPEG backend requires a CUDA-tagged build")
 }
 

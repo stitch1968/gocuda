@@ -17,6 +17,7 @@ type LibraryImplementationMode string
 const (
 	ImplementationModeNativeCUDA   LibraryImplementationMode = "native-cuda"
 	ImplementationModeValidatedGo  LibraryImplementationMode = "validated-go"
+	ImplementationModeExternalTool LibraryImplementationMode = "external-tool"
 	ImplementationModeHelperBacked LibraryImplementationMode = "helper-backed"
 )
 
@@ -25,6 +26,36 @@ type LibraryReadiness struct {
 	Mode            LibraryImplementationMode
 	ProductionReady bool
 	BlockingReason  string
+}
+
+// LibraryOperationBackend describes the selected backend for one documented
+// library operation surface. Backend is descriptive, not a production-readiness
+// claim; callers must consult LibraryReadinessMatrix and operation docs.
+type LibraryOperationBackend struct {
+	Library        string
+	Operation      string
+	Mode           LibraryImplementationMode
+	NativeOnly     bool
+	Fallback       string
+	BlockingReason string
+}
+
+var libraryOperationBackends = []LibraryOperationBackend{
+	{Library: "cuDSS", Operation: "AnalyzeAsync/FactorAsync/RefactorAsync/SolveAsync", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "strict-native handle required"},
+	{Library: "cuDSS", Operation: "Solve/Analyze/Factor/Refactor", Mode: ImplementationModeNativeCUDA, Fallback: "native or deterministic Go dispatch"},
+	{Library: "cuTENSOR", Operation: "native permutation/copy/elementwise/reduction/contraction", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "native-only; legacy handle retains fallback"},
+	{Library: "cuTENSOR", Operation: "legacy descriptors and operations", Mode: ImplementationModeValidatedGo, Fallback: "native or deterministic Go dispatch"},
+	{Library: "Thrust", Operation: "PolicyCudaStrict supported float32/float64 algorithms", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "unsupported operations return errors"},
+	{Library: "Thrust", Operation: "PolicyHost/PolicyCuda legacy algorithms", Mode: ImplementationModeValidatedGo, Fallback: "documented host-backed dispatch"},
+	{Library: "cuFFT", Operation: "native FFT", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "simulation or deterministic host dispatch"},
+	{Library: "cuRAND", Operation: "native RNG", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "host-backed fallback"},
+	{Library: "cuSPARSE", Operation: "native sparse operations", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "host or deterministic Go dispatch"},
+	{Library: "cuSOLVER", Operation: "native solver operations", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "host or deterministic Go dispatch"},
+	{Library: "cuBLAS", Operation: "SGEMM/DGEMM and strided-batched GEMM", Mode: ImplementationModeNativeCUDA, NativeOnly: true, Fallback: "native stream required"},
+	{Library: "nvJPEG", Operation: "native decode/encode", Mode: ImplementationModeValidatedGo, Fallback: "native or legacy deterministic dispatch"},
+	{Library: "nvJPEG2000", Operation: "native encode/decode/probe", Mode: ImplementationModeExternalTool, NativeOnly: true, Fallback: "native-only methods reject external-tool fallback"},
+	{Library: "AmgX", Operation: "CSR solve", Mode: ImplementationModeValidatedGo, Fallback: "native or deterministic Go dispatch"},
+	{Library: "CUTLASS", Operation: "named GEMM wrappers", Mode: ImplementationModeValidatedGo, Fallback: "cuBLAS-backed native CUDA or deterministic Go dispatch"},
 }
 
 var libraryReadinessMatrix = []LibraryReadiness{
@@ -39,7 +70,7 @@ var libraryReadinessMatrix = []LibraryReadiness{
 	{Name: "cuTENSOR", Mode: ImplementationModeValidatedGo, BlockingReason: readinessNotEstablished},
 	{Name: "CUTLASS", Mode: ImplementationModeValidatedGo, BlockingReason: readinessNotEstablished},
 	{Name: "nvJPEG", Mode: ImplementationModeValidatedGo, BlockingReason: readinessNotEstablished},
-	{Name: "nvJPEG2000", Mode: ImplementationModeValidatedGo, BlockingReason: readinessNotEstablished},
+	{Name: "nvJPEG2000", Mode: ImplementationModeExternalTool, BlockingReason: readinessNotEstablished},
 	{Name: "Thrust", Mode: ImplementationModeValidatedGo, BlockingReason: readinessNotEstablished},
 }
 
@@ -63,6 +94,14 @@ func helperBackedLibraryNames(matrix []LibraryReadiness) []string {
 func LibraryReadinessMatrix() []LibraryReadiness {
 	result := make([]LibraryReadiness, len(libraryReadinessMatrix))
 	copy(result, libraryReadinessMatrix)
+	return result
+}
+
+// LibraryOperationBackends returns operation-level backend inventory entries.
+// The returned slice is a copy and can be safely modified by callers.
+func LibraryOperationBackends() []LibraryOperationBackend {
+	result := make([]LibraryOperationBackend, len(libraryOperationBackends))
+	copy(result, libraryOperationBackends)
 	return result
 }
 
